@@ -40,7 +40,7 @@ log = logging.getLogger("watchlist-sync")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
 GUID_KEEP_DAYS = 30
