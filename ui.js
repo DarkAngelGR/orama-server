@@ -1,0 +1,422 @@
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const api = async (path, opts={}) => {
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const text = await r.text();
+  try { return text ? JSON.parse(text) : {}; }
+  catch (e) { return {error: text || ("error " + r.status)}; }
+};
+const ago = ts => {
+  if (!ts) return "";
+  const s = Math.round(Date.now()/1000 - ts);
+  if (s < 60) return "just now";
+  if (s < 3600) return Math.round(s/60) + " min ago";
+  if (s < 86400) return Math.round(s/3600) + " h ago";
+  return new Date(ts*1000).toLocaleDateString();
+};
+
+let lastStatus = null;
+let dismissed = null;
+let updateState = null;
+let updateTimer = null;
+
+function showPage(name) {
+  document.querySelectorAll(".page").forEach(p => p.classList.toggle("hidden", p.id !== "page-" + name));
+  document.querySelectorAll(".rail a").forEach(a => a.classList.toggle("on", a.dataset.page === name));
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (name === "updates") loadUpdates();
+  if (name === "settings") {
+    const box = $("#updater-settings");
+    if (box) box.scrollIntoView({block: "nearest"});
+  }
+}
+function pageFromHash() {
+  const name = (location.hash || "#overview").slice(1);
+  return document.getElementById("page-" + name) ? name : "overview";
+}
+document.querySelectorAll("[data-page]").forEach(a => a.addEventListener("click", e => {
+  e.preventDefault();
+  showPage(a.dataset.page);
+}));
+window.addEventListener("hashchange", () => showPage(pageFromHash()));
+
+function renderStatus(st) {
+  lastStatus = st;
+  if (st.version) $("#ver").textContent = "v" + st.version;
+  const hero = $("#heroTitle");
+  const lead = $("#heroStatus");
+  if (st.running) { hero.textContent = "Syncing now"; lead.textContent = "A sync is in progress."; }
+  else if (st.problem) { hero.textContent = "Setup needed"; lead.textContent = st.problem; }
+  else if (st.dry_run) { hero.textContent = "Dry run"; lead.textContent = "Syncing every " + st.interval_min + " min. Nothing is added yet."; }
+  else { hero.textContent = "Syncing every " + st.interval_min + " min"; lead.textContent = "Watchlists are going to Sonarr and Radarr."; }
+
+  const b = $("#banner");
+  if (st.problem) { b.classList.remove("hidden"); b.innerHTML = "<strong>Almost there.</strong> " + esc(st.problem); }
+  else if (st.dry_run) { b.classList.remove("hidden"); b.innerHTML = "<strong>Dry run is on.</strong> Nothing is being added yet. Check the list, then untick Dry run in Settings."; }
+  else b.classList.add("hidden");
+
+  const ac = st.action, box = $("#actionBox");
+  if (ac && !(ac.state === "done" && dismissed === ac.user + ac.deleted.length)) {
+    box.classList.remove("hidden");
+    const verb = st.dry_run ? "Would delete" : "Deleted";
+    box.innerHTML = ac.state === "running"
+      ? `<strong>Excluding ${esc(ac.user)}…</strong> ${ac.total ? `deleting ${ac.deleted.length + ac.errors.length} of ${ac.total}` : ""}`
+      : `<strong>${esc(ac.user)} is excluded.</strong> ${ac.deleted.length ? `${verb} ${ac.deleted.length}: ${ac.deleted.map(esc).join(", ")}.` : "Nothing was deleted."}
+         ${ac.untagged.length ? `<div class="small muted">Kept for other users: ${ac.untagged.map(esc).join(", ")}</div>` : ""}
+         ${ac.errors.map(e => `<div class="err">${esc(e)}</div>`).join("")}
+         <div class="hero-row tight"><button class="link" id="dismissAct" type="button">Dismiss</button></div>`;
+    const d = $("#dismissAct"); if (d) d.onclick = () => { dismissed = ac.user + ac.deleted.length; box.classList.add("hidden"); };
+  } else box.classList.add("hidden");
+
+  const a = st.account;
+  $("#acctBox").innerHTML = a
+    ? `<div class="acct">${a.thumb ? `<img src="${esc(a.thumb)}" alt="">` : ""}<div><div><strong>${esc(a.username)}</strong></div>
+       <div class="small muted">Signed in. Reading your watchlist and your friends'.</div></div></div>
+       <div class="hero-row tight"><button id="logoutBtn" class="ghost" type="button">Sign out</button></div>`
+    : `<p class="small muted">Sign in with the Plex account that owns the server. Plex opens in a new window.</p>
+       <button class="primary" id="loginBtn" type="button">Sign in with Plex</button><div id="loginMsg" class="small muted"></div>`;
+  if (a) $("#logoutBtn").onclick = logout; else $("#loginBtn").onclick = login;
+
+  const r = st.last_run || {};
+  if (r.skipped) $("#runBox").innerHTML = `<span class="muted">${esc(r.skipped)}</span>`;
+  else if (r.started) {
+    const verb = r.dry_run ? "Would add" : "Added";
+    const list = [...(r.added_series||[]), ...(r.added_movies||[])];
+    $("#runBox").innerHTML = `
+      <div class="stats">
+        <div class="stat"><div class="n">${r.shows ?? 0}</div><div class="l">shows watchlisted</div></div>
+        <div class="stat"><div class="n">${r.movies ?? 0}</div><div class="l">movies watchlisted</div></div>
+        <div class="stat"><div class="n">${list.length}</div><div class="l">${esc(verb.toLowerCase())}</div></div>
+      </div>
+      <div class="small muted">${ago(r.started)} · took ${r.duration_s ?? "?"}s</div>
+      ${list.length ? `<div class="small">${verb}: ${list.map(esc).join(", ")}</div>` : ""}
+      ${(r.errors||[]).map(e => `<div class="err">${esc(e)}</div>`).join("")}`;
+  }
+
+  const recent = (st.recent || []).filter(x => x.result === "added" || x.result === "auto-requested").slice(0, 8);
+  $("#recentBox").innerHTML = recent.length
+    ? recent.map(x => `<div class="poster">${x.poster
+        ? `<div class="art"><img src="${esc(x.poster)}" alt=""></div><div class="name">${esc(x.title)}</div>`
+        : `<div class="art"><span>${esc(x.title)}</span></div>`}</div>`).join("")
+    : `<span class="muted small">Nothing yet.</span>`;
+
+  const up = st.updates || {};
+  const card = $("#ovUpdate");
+  const latestVer = up.latest || "";
+  const onTv = up.installed || "unknown";
+  card.innerHTML = up.check_error
+    ? `<div class="err">${esc(up.check_error)}</div>`
+    : `<div>On the TV <strong>${esc(onTv)}</strong></div><div class="small muted">Latest ${esc(latestVer || "not checked")}</div>`;
+  const ib = $("#ovInstall");
+  ib.disabled = !latestVer || up.busy;
+  ib.textContent = up.busy ? "Installing…" : (up.update_available ? "Install " + latestVer : "Install");
+
+  if (st.users && st.users.length) {
+    const note = {ok:"", private:"Watchlist is private. They need to set Watchlist visibility to Friends in their Plex privacy settings", excluded:"Excluded in settings"};
+    $("#usersBox").innerHTML = `<div class="list"><div class="rowitem head"><span>User</span><span class="hide-sm">Role</span><span>Watchlist</span><span></span></div>${
+      st.users.map(u => `<div class="rowitem"><div><strong>${esc(u.name)}</strong>
+        <div class="small muted">${esc(u.role)}</div>
+        <span class="chip ${esc(u.status)}">${u.status === "ok" ? "readable" : esc(u.status)}</span>
+        ${note[u.status] ? `<div class="small muted">${esc(note[u.status])}</div>` : ""}</div>
+        <div class="hide-sm muted">${esc(u.role)}</div>
+        <div>${esc(u.items ?? "—")}</div>
+        <div>${u.status === "excluded"
+          ? `<button class="link" type="button" data-include="${esc(u.name)}">Include again</button>`
+          : `<button class="link" type="button" data-exclude="${esc(u.name)}">Exclude…</button>`}</div></div>`).join("")}</div>`;
+    $("#usersBox").querySelectorAll("[data-exclude]").forEach(b => b.onclick = () => openExclude(b.dataset.exclude));
+    $("#usersBox").querySelectorAll("[data-include]").forEach(b => b.onclick = () => includeUser(b.dataset.include));
+  }
+
+  const f = $("#userFilter"), cur = f.value;
+  const names = [...new Set((st.recent||[]).flatMap(x => x.users ? x.users.split(",") : []))].sort();
+  f.innerHTML = `<option value="">Everyone</option>` + names.map(n => `<option value="${esc(n)}" ${n===cur?"selected":""}>${esc(n)}</option>`).join("");
+  renderRequests();
+}
+
+function renderRequests() {
+  const st = lastStatus; if (!st) return;
+  const who = $("#userFilter").value;
+  const rows = (st.recent||[]).filter(x => !who || (x.users||"").split(",").includes(who));
+  $("#reqBox").innerHTML = rows.length
+    ? `<div class="rowitem head"><span>Title</span><span class="hide-sm">Where</span><span>Who</span><span>Result</span></div>` +
+      rows.map(x => `<div class="rowitem"><div><strong>${esc(x.title)}</strong><div class="small muted">${ago(x.ts)}</div></div>
+        <div class="hide-sm muted">${x.service === "sonarr" ? "Sonarr" : "Radarr"}</div>
+        <div>${esc((x.users||"").split(",").join(", "))}</div>
+        <div><span class="chip ${x.result === "added" || x.result === "auto-requested" ? "ok" : ""}">${({added:"added", requested:"requested", "auto-requested":"auto-requested", deleted:"deleted"})[x.result] || "already there"}</span></div></div>`).join("")
+    : `<span class="muted small">Nothing yet.</span>`;
+}
+
+function renderTvErrors(data) {
+  if (!data) return;
+  const logs = data.logs || [];
+  $("#tvErrBox").innerHTML = logs.length
+    ? logs.map(x => `<div class="rowitem">
+        <div><span class="chip ${x.level === "error" ? "bad" : "warn"}">${esc(x.level)}</span>
+          <div class="small">${esc(x.message)}</div></div>
+        <div class="small">${esc(x.where || "—")}</div>
+        <div class="muted small">${esc(x.device || "—")}${x.version ? ` (${esc(x.version)})` : ""}</div>
+        <div class="muted small">${ago(x.ts)} · ${esc(x.ip || "—")}</div></div>`).join("")
+    : `<span class="muted small">No TV errors recorded.</span>`;
+
+  const perf = data.perf || [];
+  $("#tvPerfBox").innerHTML = perf.length
+    ? perf.map(x => `<div class="rowitem">
+        <div class="small">${esc(x.message)}</div>
+        <div class="small">${esc(x.where || "—")}</div>
+        <div class="muted small">${esc(x.device || "—")}</div>
+        <div class="muted small">${ago(x.ts)} · ${esc(x.ip || "—")}</div></div>`).join("")
+    : `<span class="muted small">No TV performance entries recorded.</span>`;
+
+  const af = data.auto_fetches || [];
+  $("#autoFetchBox").innerHTML = af.length
+    ? af.map(x => `<div class="rowitem">
+        <div>${esc(x.tmdb)}</div>
+        <div class="muted small">${esc(x.trigger)}</div>
+        <div><span class="chip ${x.status === "added" ? "ok" : (["low-space", "quota-reached", "unavailable", "space-unavailable", "trigger-conflict"].includes(x.status) ? "bad" : "")}">${esc(x.status)}</span></div>
+        <div class="muted small">${ago(x.ts || x.time)}</div></div>`).join("")
+    : `<span class="muted small">No auto-fetch decisions recorded.</span>`;
+}
+
+function sizeOf(n) {
+  n = Number(n) || 0;
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : Math.round(n)) + " " + units[i];
+}
+
+function renderCleanup(data) {
+  if (!data) return;
+  const note = $("#cleanupNote");
+  const bits = [];
+  if (data.watch_note) bits.push(data.watch_note);
+  const sum = data.summary || {};
+  if (sum.at) {
+    const verb = sum.dry_run ? "Would free" : "Freed";
+    bits.push(`${verb} ${sizeOf(sum.freed)}` + (sum.deleted && sum.deleted.length ? ": " + sum.deleted.join(", ") : "") + " · " + ago(sum.at));
+  }
+  note.textContent = bits.join(" ") || (data.enabled ? "Nothing is queued for deletion." : "Cleanup is off. Turn a rule on under Settings.");
+  const rows = data.pending || [];
+  $("#cleanupBox").innerHTML = rows.length
+    ? rows.map(x => `<div class="rowitem"><div><strong>${esc(x.title)}</strong><div class="small muted">${esc(x.why)}</div></div>
+        <div class="muted">${sizeOf(x.size)}</div>
+        <div class="muted small">${x.last_watched ? ago(x.last_watched) : "—"}</div>
+        <div><button class="link" type="button" data-keep="${esc(x.service)}:${esc(x.id)}:${x.season == null ? -1 : esc(x.season)}">Keep</button></div></div>`).join("")
+    : `<span class="muted small">Nothing is queued for deletion.</span>`;
+  $("#cleanupBox").querySelectorAll("[data-keep]").forEach(b => b.onclick = () => keepTitle(b.dataset.keep, true));
+  const kept = data.kept || [];
+  $("#cleanupKept").innerHTML = kept.length
+    ? `<div class="small muted">Kept</div>` + kept.map(x => `<div class="rowitem"><div>${esc(x.title || (x.service + " " + x.id))}${x.season == null ? "" : " S" + String(x.season).padStart(2, "0")}</div>
+        <div></div><div></div>
+        <div><button class="link" type="button" data-unkeep="${esc(x.service)}:${esc(x.id)}:${x.season == null ? -1 : esc(x.season)}">Remove</button></div></div>`).join("")
+    : "";
+  $("#cleanupKept").querySelectorAll("[data-unkeep]").forEach(b => b.onclick = () => keepTitle(b.dataset.unkeep, false));
+}
+
+async function keepTitle(key, keep) {
+  const [service, id, season] = key.split(":");
+  await api(keep ? "/api/cleanup/keep" : "/api/cleanup/unkeep", {method:"POST", body: JSON.stringify({
+    service, id: Number(id), season: Number(season)})});
+  try { renderCleanup(await api("/api/cleanup")); } catch (e) {}
+}
+
+function paintUpdates(s) {
+  updateState = s;
+  if (!s) return;
+  $("#upInstalled").textContent = s.installed || "unknown";
+  $("#upLatest").textContent = s.latest ? s.latest.version : "—";
+  $("#upNotes").textContent = s.latest && s.latest.notes ? s.latest.notes : "";
+  const b = $("#upInstall");
+  b.disabled = s.busy || !s.latest;
+  b.textContent = s.busy ? "Installing…" : s.latest ? (s.update_available ? "Install " + s.latest.version : "Reinstall " + s.latest.version) : "Install";
+  const m = $("#upMsg");
+  if (s.busy) { m.className = "small"; m.textContent = "Working. The app on the TV will close and reopen."; }
+  else if (s.last) { m.className = "small " + (s.last.ok ? "ok" : "bad"); m.textContent = s.last.message; }
+  else if (s.check_error) { m.className = "small bad"; m.textContent = s.check_error; }
+  else m.textContent = s.tv_ip ? "" : "Set the TV address under Settings before installing.";
+  $("#upLog").textContent = (s.log || []).slice().reverse().join("\n");
+  const cert = s.certificate || {};
+  $("#certText").textContent = cert.detail || (cert.present ? "Certificate saved." : "No certificate uploaded.");
+  $("#certText").className = "small " + (cert.covers_tv ? "ok" : "muted");
+  if (s.busy && !updateTimer) updateTimer = setInterval(loadUpdates, 2000);
+  if (!s.busy && updateTimer) { clearInterval(updateTimer); updateTimer = null; }
+}
+
+async function loadUpdates() {
+  try { paintUpdates(await api("/api/updates/status")); } catch (e) { $("#upMsg").textContent = e.message; }
+}
+
+async function refresh() {
+  try { renderStatus(await api("/api/status")); } catch (e) {}
+  try { renderTvErrors(await api("/api/tv-errors")); } catch (e) {}
+  try { renderCleanup(await api("/api/cleanup")); } catch (e) {}
+}
+
+async function login() {
+  const win = window.open("about:blank", "plexauth", "width=600,height=720");
+  const msg = $("#loginMsg");
+  msg.textContent = "Opening Plex…";
+  const pin = await api("/api/plex/pin", {method:"POST"});
+  if (pin.error) { msg.textContent = pin.error; if (win) win.close(); return; }
+  if (win) win.location = pin.url; else window.open(pin.url, "_blank");
+  msg.textContent = "Waiting for you to sign in to Plex…";
+  const until = Date.now() + 10*60*1000;
+  while (Date.now() < until) {
+    await new Promise(r => setTimeout(r, 2000));
+    const res = await api("/api/plex/pin/" + pin.id);
+    if (res.done) { if (win && !win.closed) win.close(); refresh(); return; }
+    if (res.error) { msg.textContent = res.error; return; }
+  }
+  msg.textContent = "Timed out. Try again.";
+}
+
+const dlg = $("#exDlg");
+let exUser = null;
+async function openExclude(name) {
+  exUser = name;
+  const plan = await api("/api/users/" + encodeURIComponent(name) + "/plan");
+  const li = arr => arr.map(x => `<li>${esc(x.title)} <span class="muted small">· ${x.service === "sonarr" ? "Sonarr" : "Radarr"}</span></li>`).join("");
+  const n = (plan.delete || []).length;
+  $("#exBody").innerHTML = `
+    <h3>Exclude ${esc(name)}?</h3>
+    <p class="small muted">Their watchlist will stop syncing. You can include them again later.</p>
+    ${n ? `<label class="optbox"><input type="checkbox" id="exDelete" checked>
+             <span><strong>Also delete ${n} title${n > 1 ? "s" : ""} they requested</strong>, including the downloaded files${plan.dry_run ? " (dry run is on, so nothing will actually be deleted)" : ""}.</span></label>
+           <ul>${li(plan.delete)}</ul>`
+        : `<p class="small">Nothing to delete. No titles were added only because of ${esc(name)}.</p>`}
+    ${plan.keep && plan.keep.length ? `<div class="small muted">Kept because someone else wants them too:</div>
+           <ul class="small">${plan.keep.map(x => `<li>${esc(x.title)} <span class="muted">· ${x.others.map(esc).join(", ")}</span></li>`).join("")}</ul>` : ""}
+    <p class="small muted">Only titles watchlist-sync added are ever deleted. Anything that was already in your library stays.</p>`;
+  const go = $("#exGo");
+  const sync = () => { const c = $("#exDelete"); go.textContent = c && c.checked ? `Exclude and delete ${n}` : "Exclude only"; };
+  sync(); const c = $("#exDelete"); if (c) c.onchange = sync;
+  dlg.showModal();
+}
+$("#exCancel").onclick = () => dlg.close();
+$("#exGo").onclick = async () => {
+  const c = $("#exDelete");
+  dlg.close();
+  const res = await api("/api/users/" + encodeURIComponent(exUser) + "/exclude", {method:"POST", body: JSON.stringify({delete: !!(c && c.checked)})});
+  if (res.error) alert(res.error);
+  dismissed = null; refresh(); loadSettings();
+};
+async function includeUser(name) {
+  await api("/api/users/" + encodeURIComponent(name) + "/include", {method:"POST", body:"{}"});
+  refresh(); loadSettings();
+}
+async function logout() {
+  if (!confirm("Sign out of Plex? Syncing stops until you sign in again.")) return;
+  await api("/api/plex/logout", {method:"POST"}); refresh();
+}
+
+const form = $("#settings");
+function fillSelect(name, options, current, placeholder) {
+  const sel = form.elements[name];
+  const opts = options.slice();
+  if (current && !opts.some(o => o.value === current)) opts.unshift({value: current, label: current});
+  sel.innerHTML = `<option value="">${esc(placeholder)}</option>` + opts.map(o =>
+    `<option value="${esc(o.value)}" ${o.value === current ? "selected" : ""}>${esc(o.label)}</option>`).join("");
+}
+let settings = {};
+async function loadSettings() {
+  settings = await api("/api/settings");
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    if (el.type === "checkbox") el.checked = !!settings[el.name];
+    else if (el.type === "password") el.placeholder = settings[el.name + "_set"] ? "Saved. Leave blank to keep it." : el.placeholder;
+    else if (el.tagName !== "SELECT" || el.options.length) el.value = settings[el.name] ?? "";
+  }
+  for (const svc of ["sonarr","radarr"]) {
+    fillSelect(svc + "_quality_profile", [], settings[svc + "_quality_profile"], "First profile (press Test to choose)");
+    fillSelect(svc + "_root_folder", [], settings[svc + "_root_folder"], "First root folder (press Test to choose)");
+  }
+  fillSelect("sonarr_anime_root_folder", [], settings.sonarr_anime_root_folder, "Off: anime is added like any show");
+  fillSelect("sonarr_anime_quality_profile", [], settings.sonarr_anime_quality_profile, "Same profile as other shows");
+  form.elements.sonarr_monitor.value = settings.sonarr_monitor;
+  form.elements.sonarr_series_type.value = settings.sonarr_series_type;
+  form.elements.radarr_min_availability.value = settings.radarr_min_availability;
+}
+
+form.querySelectorAll("[data-test]").forEach(btn => btn.onclick = async () => {
+  const svc = btn.dataset.test, out = $("#test-" + svc);
+  out.className = "testline muted"; out.textContent = "Testing…";
+  if (svc === "ntfy" || svc === "discord") {
+    const res = await api("/api/test/notify", {method:"POST", body: JSON.stringify({
+      channel: svc,
+      ntfy_url: form.elements.ntfy_url.value,
+      ntfy_token: form.elements.ntfy_token.value,
+      discord_webhook: form.elements.discord_webhook.value,
+    })});
+    out.className = "testline " + (res.ok ? "ok" : "bad");
+    out.textContent = res.ok ? "Sent" : (res.error || "Failed");
+    return;
+  }
+  const res = await api("/api/test/" + svc, {method:"POST", body: JSON.stringify({
+    url: form.elements[svc + "_url"].value, api_key: form.elements[svc + "_api_key"].value})});
+  if (!res.ok) { out.className = "testline bad"; out.textContent = res.error || "Failed"; return; }
+  out.className = "testline ok"; out.textContent = "Connected" + (res.version ? " · v" + res.version : "");
+  if (res.profiles) {
+    const curP = form.elements[svc + "_quality_profile"].value, curR = form.elements[svc + "_root_folder"].value;
+    fillSelect(svc + "_quality_profile", res.profiles.map(p => ({value:p.name, label:p.name})), curP, "First profile");
+    fillSelect(svc + "_root_folder", res.roots.map(p => ({value:p, label:p})), curR, "First root folder");
+    if (svc === "sonarr") {
+      fillSelect("sonarr_anime_root_folder", res.roots.map(p => ({value:p, label:p})),
+                 form.elements.sonarr_anime_root_folder.value, "Off: anime is added like any show");
+      fillSelect("sonarr_anime_quality_profile", res.profiles.map(p => ({value:p.name, label:p.name})),
+                 form.elements.sonarr_anime_quality_profile.value, "Same profile as other shows");
+    }
+  }
+});
+
+form.onsubmit = async e => {
+  e.preventDefault();
+  const data = {};
+  for (const el of form.elements) {
+    if (!el.name) continue;
+    data[el.name] = el.type === "checkbox" ? el.checked : el.value;
+  }
+  const msg = $("#saveMsg"); msg.textContent = "Saving…";
+  await api("/api/settings", {method:"POST", body: JSON.stringify(data)});
+  form.querySelectorAll("input[type=password]").forEach(i => i.value = "");
+  await loadSettings();
+  msg.textContent = "Saved. Syncing now.";
+  setTimeout(() => msg.textContent = "", 4000);
+  refresh();
+};
+
+async function startInstall() {
+  const version = updateState && updateState.latest ? updateState.latest.version : undefined;
+  const res = await api("/api/updates/install", {method:"POST", body: JSON.stringify(version ? {version} : {})});
+  if (res.error) $("#upMsg").textContent = res.error;
+  loadUpdates();
+}
+$("#syncBtn").onclick = async () => { await api("/api/sync", {method:"POST"}); setTimeout(refresh, 800); };
+$("#ovInstall").onclick = () => { showPage("updates"); startInstall(); };
+$("#upInstall").onclick = startInstall;
+$("#upCheck").onclick = async () => {
+  $("#upMsg").textContent = "Checking…";
+  try { paintUpdates(await api("/api/updates/check", {method:"POST", body:"{}"})); }
+  catch (e) { $("#upMsg").textContent = e.message; }
+};
+$("#userFilter").onchange = renderRequests;
+$("#certFile").onchange = async () => {
+  const file = $("#certFile").files[0];
+  if (!file) return;
+  $("#certText").textContent = "Uploading…";
+  const r = await fetch("/api/updates/certificate", {method:"POST", headers:{"Content-Type":"application/zip"}, body: await file.arrayBuffer()});
+  const res = await r.json().catch(() => ({}));
+  $("#certText").textContent = res.error || (res.ok ? "Certificate saved." : "Upload failed.");
+  $("#certFile").value = "";
+  loadUpdates();
+};
+$("#certCheck").onclick = async () => {
+  $("#certText").textContent = "Checking the TV…";
+  const res = await api("/api/updates/certificate/check", {method:"POST", body:"{}"});
+  $("#certText").textContent = res.detail || res.error || "No answer.";
+  $("#certText").className = "small " + (res.covers_tv ? "ok" : "bad");
+};
+
+loadSettings();
+refresh();
+showPage(pageFromHash());
+setInterval(refresh, 5000);
