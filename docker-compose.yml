@@ -1,15 +1,23 @@
-# watchlist-sync. Start it with:  docker compose up -d
+# Orama Server. Start it with:  docker compose up -d
 # Then open http://<server-ip>:8789 to sign in with Plex and connect Sonarr/Radarr/Bazarr.
+# It was Watchlist Sync. The same image is also published as watchlist-sync.
 services:
-  watchlist-sync:
-    image: ghcr.io/darkangelgr/watchlist-sync:latest
+  orama-server:
+    image: ghcr.io/darkangelgr/orama-server:latest
     # build: .                  # or build it from this folder instead
-    container_name: watchlist-sync
-    network_mode: host          # reaches Sonarr/Radarr/Bazarr on this machine and your LAN
+    container_name: orama-server
+    network_mode: host          # reaches Sonarr/Radarr/Bazarr and the TV on this machine's LAN
     environment:
       - TZ=Europe/London        # your time zone
-      # - UI_PASSWORD=change-me # optional: password-protect the web UI (recommended)
-      # - PORT=8789
+      # - UI_PASSWORD=change-me # optional: password-protect the web UI (recommended). PASSWORD is accepted too.
+      # - PORT=8789             # web UI and API
+      # - INSTALLER_PORT=8790   # old installer API for TVs that still call 8790. Set 0 to turn it off.
+      # - TV_IP=192.168.1.50    # Samsung TV. Needed to install Orama.
+      # - AUTO_INSTALL=false    # install a new Orama release when the TV is on
+      # - CHECK_HOURS=6
+      # - ALLOW_REINSTALL=false # let Apps2Samsung remove and reinstall (erases Orama's settings)
+      # - GITHUB_TOKEN=         # read-only token, only while the Orama repo is private
+      # - GITHUB_REPO=DarkAngelGR/orama
     volumes:
-      - ./data:/data            # settings, Plex sign-in and history
+      - ./data:/data            # settings, Plex sign-in, history, and apps2samsung/Certificate
     restart: unless-stopped

@@ -1,7 +1,7 @@
 # Publishes a release whenever VERSION in app.py changes on main: runs the
-# tests, pushes the Docker image to GitHub's registry
-# (ghcr.io/<owner>/watchlist-sync:<version> and :latest, for amd64 and arm64),
-# and creates a GitHub release with the commit message as notes.
+# tests, pushes the Docker image to GitHub's registry as both
+# ghcr.io/<owner>/orama-server and ghcr.io/<owner>/watchlist-sync
+# (<version> and :latest, amd64 and arm64), and creates a GitHub release.
 name: Release
 
 on:
@@ -26,7 +26,8 @@ jobs:
           V=$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' app.py)
           echo "version=$V" >> "$GITHUB_OUTPUT"
           if gh release view "v$V" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
-          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          OWNER=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "OWNER=$OWNER" >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -55,8 +56,10 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ env.IMAGE }}:${{ steps.v.outputs.version }}
-            ${{ env.IMAGE }}:latest
+            ghcr.io/${{ env.OWNER }}/orama-server:${{ steps.v.outputs.version }}
+            ghcr.io/${{ env.OWNER }}/orama-server:latest
+            ghcr.io/${{ env.OWNER }}/watchlist-sync:${{ steps.v.outputs.version }}
+            ghcr.io/${{ env.OWNER }}/watchlist-sync:latest
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.v.outputs.version }}
@@ -66,8 +69,8 @@ jobs:
         if: steps.v.outputs.exists != 'true'
         run: |
           git log -1 --pretty=%B | grep -vE '^Co-Authored-By:' > notes.md
-          printf '\n```\ndocker pull %s:%s\n```\n' "$IMAGE" "$V" >> notes.md
-          gh release create "v$V" --title "watchlist-sync $V" --notes-file notes.md --target "$GITHUB_SHA"
+          printf '\n```\ndocker pull ghcr.io/%s/orama-server:%s\n```\n\nThe same image is also published as `ghcr.io/%s/watchlist-sync:%s`.\n' "$OWNER" "$V" "$OWNER" "$V" >> notes.md
+          gh release create "v$V" --title "Orama Server $V" --notes-file notes.md --target "$GITHUB_SHA"
         env:
           GH_TOKEN: ${{ github.token }}
           V: ${{ steps.v.outputs.version }}
