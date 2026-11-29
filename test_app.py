@@ -2,6 +2,13 @@ import json, os, re, tempfile
 import requests
 import app
 
+def ui_source():
+    chunks = []
+    for name in ("ui.html", "ui.js", "ui.css"):
+        with open(os.path.join(app.HERE, name), encoding="utf-8") as f:
+            chunks.append(f.read())
+    return "\n".join(chunks)
+
 calls = []
 pin_polls = []
 
@@ -971,8 +978,7 @@ with patch.object(app.requests, "get", side_effect=bz_test_get), \
     assert res["results"][0]["score"] == 0.0
 
 # 10. UI XSS Escaping Verification
-with open(os.path.join(app.HERE, "ui.html"), "r", encoding="utf-8") as f:
-    ui_content = f.read()
+ui_content = ui_source()
 assert "${esc(u.role)}" in ui_content
 assert "${esc(u.status)}" in ui_content
 assert "${esc(u.items ?? \"—\")}" in ui_content
@@ -1427,8 +1433,7 @@ def tv_log_tests():
                     assert messages[-1] == "entry 50"  # oldest remaining
 
                     # 6. Escaping in UI HTML
-                    with open(os.path.join(app.HERE, "ui.html"), "r", encoding="utf-8") as f:
-                        ui_text = f.read()
+                    ui_text = ui_source()
 
                     assert "renderTvErrors" in ui_text
                     assert 'id="tvErrBox"' in ui_text
@@ -3281,6 +3286,189 @@ def call_server(root, path, body):
         return json.loads(r.read() or b"{}")
 
 cleanup_tests()
+
+def updater_tests():
+    import io, zipfile, base64 as b64
+    assert app.parse_version("v1.2.10") == (1, 2, 10)
+    assert app.newer("1.2.1", "1.2.0") and not app.newer("1.2.0", "1.2.0")
+    assert app.newer("1.0", "") and not app.newer("", "1.0")
+    keys = ("TV_IP", "AUTO_INSTALL", "CHECK_HOURS", "ALLOW_REINSTALL", "GITHUB_REPO", "GITHUB_TOKEN")
+    saved_env = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ.update({
+            "TV_IP": "192.168.1.50", "AUTO_INSTALL": "true", "CHECK_HOURS": "3",
+            "ALLOW_REINSTALL": "yes", "GITHUB_REPO": "DarkAngelGR/orama",
+            "GITHUB_TOKEN": "gh-secret-token",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            sy = app.Syncer(td)
+            try:
+                all_s = sy.settings.all()
+                assert all_s["tv_ip"] == "192.168.1.50" and all_s["auto_install"] is True
+                assert all_s["check_hours"] == 3 and all_s["allow_reinstall"] is True
+                pub = sy.settings.public()
+                assert pub["github_token_set"] is True and "gh-secret-token" not in json.dumps(pub)
+                sy.settings.update({"auto_install": False, "github_token": "", "check_hours": 0})
+                assert sy.settings.all()["auto_install"] is False
+                assert sy.settings.all()["github_token"] == "gh-secret-token"
+                assert sy.settings.all()["check_hours"] == 0.25
+                sy.settings.update({"check_hours": 9999, "tv_ip": "10.0.0.8"})
+                assert sy.settings.all()["check_hours"] == 168
+
+                up = sy.updater
+                up.update(latest={"version": "2.0.0", "notes": "Faster home.", "tag": "v2.0.0", "name": "v2.0.0",
+                                  "published": "", "url": "", "asset": "http://example/a.wgt",
+                                  "asset_name": "a.wgt", "size": 4},
+                          checked_at="t", check_error="")
+                up.update(installed="1.9.0", installed_at="t")
+                body = up.public()
+                assert body["product"] == "flexplex-installer" and body["server"] == "orama-server"
+                assert body["version"] == app.INSTALLER_VERSION
+                assert body["update_available"] is True and body["installed"] == "1.9.0"
+                for key in ("installed", "latest", "update_available", "busy", "last", "check_error",
+                            "repo", "tv_ip", "auto_install", "log", "certificate"):
+                    assert key in body, key
+                up.note_seen("2.1.0")
+                assert up.public()["installed"] == "2.1.0"
+                up.note_seen("nope")
+                assert up.data["seen_on_tv"] == "2.1.0"
+                summary = up.summary()
+                assert summary["latest"] == "2.0.0" and "log" not in summary
+
+                bad = io.BytesIO()
+                with zipfile.ZipFile(bad, "w") as z:
+                    z.writestr("../evil.txt", "nope")
+                try:
+                    up.install_certificate(bad.getvalue())
+                    raise AssertionError("traversal should fail")
+                except ValueError:
+                    pass
+                assert not os.path.exists(os.path.join(td, "evil.txt"))
+                link = io.BytesIO()
+                with zipfile.ZipFile(link, "w") as z:
+                    info = zipfile.ZipInfo("link.txt")
+                    info.external_attr = (0o120777) << 16
+                    z.writestr(info, "target")
+                try:
+                    up.install_certificate(link.getvalue())
+                    raise AssertionError("symlink should fail")
+                except ValueError:
+                    pass
+                try:
+                    up.install_certificate(b"x" * (app.CERT_ZIP_MAX + 1))
+                    raise AssertionError("size")
+                except ValueError as e:
+                    assert "too large" in str(e)
+                good = io.BytesIO()
+                with zipfile.ZipFile(good, "w") as z:
+                    z.writestr("Certificate/author.p12", b"cert-bytes")
+                    z.writestr("Certificate/sub/device.xml", b"<x/>")
+                saved = up.install_certificate(good.getvalue())
+                assert saved["files"] == 2 and up.certificate_present()
+                cert = os.path.join(td, "apps2samsung", "Certificate", "author.p12")
+                assert open(cert, "rb").read() == b"cert-bytes"
+                assert not os.path.exists(os.path.join(td, "apps2samsung", "author.p12"))
+
+                installed = []
+                up.check_latest = lambda: {"version": "3.1.0", "notes": "", "tag": "v3.1.0", "name": "3.1.0",
+                                            "published": "", "url": "", "asset": "http://example/a.wgt",
+                                            "asset_name": "a.wgt", "size": 1}
+                up.do_install = lambda latest: installed.append(latest["version"])
+                assert up.start_install("9.9.9") is True
+                for _ in range(50):
+                    if not up.busy:
+                        break
+                    time.sleep(0.02)
+                assert installed == [] and up.data["last"]["ok"] is False
+                assert up.start_install("3.1.0") is True
+                for _ in range(50):
+                    if not up.busy:
+                        break
+                    time.sleep(0.02)
+                assert installed == ["3.1.0"] and up.data["last"]["ok"] is True
+                with up.lock:
+                    up.busy = True
+                assert up.start_install("3.1.0") is False
+                up.busy = False
+
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(sy, "secret"))
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                root = f"http://127.0.0.1:{srv.server_port}"
+                auth = {"Authorization": "Basic " + b64.b64encode(b"flexplex:secret").decode()}
+                try:
+                    urllib.request.urlopen(root + "/api/updates/status")
+                    raise AssertionError("expected 401")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 401 and "WWW-Authenticate" not in dict(e.headers)
+                req = urllib.request.Request(root + "/api/updates/status?installed=1.4.0", headers={
+                    **auth, "Origin": "http://192.168.1.40:8080"})
+                with urllib.request.urlopen(req) as r:
+                    got = json.loads(r.read())
+                    headers = dict(r.headers)
+                assert got["product"] == "flexplex-installer" and got["server"] == "orama-server"
+                # The report replaces seen_on_tv. installed() is the newer of that and the copy this server put on the TV.
+                assert got["installed"] == "1.9.0"
+                assert headers.get("Access-Control-Allow-Origin") == "http://192.168.1.40:8080"
+                st_req = urllib.request.Request(root + "/api/status", headers=auth)
+                with urllib.request.urlopen(st_req) as r:
+                    st = json.loads(r.read())
+                assert st["version"] == app.VERSION and st["updates"]["tv_ip"] == "10.0.0.8"
+                assert "product" not in st
+                info_req = urllib.request.Request(root + "/api/tv", headers=auth)
+                with urllib.request.urlopen(info_req) as r:
+                    info = json.loads(r.read())
+                assert info["product"] == "watchlist-sync"
+                bad_req = urllib.request.Request(root + "/api/updates/install", data=b'{"version":"v1"}',
+                                                 headers={**auth, "Content-Type": "application/json"}, method="POST")
+                try:
+                    urllib.request.urlopen(bad_req)
+                    raise AssertionError("bad version")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 400
+                with up.lock:
+                    up.busy = True
+                busy_req = urllib.request.Request(root + "/api/updates/install", data=b"{}",
+                                                   headers={**auth, "Content-Type": "application/json"}, method="POST")
+                try:
+                    urllib.request.urlopen(busy_req)
+                    raise AssertionError("busy")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 409
+                up.busy = False
+                evil = urllib.request.Request(root + "/api/updates/check", data=b"{}", method="POST",
+                                               headers={**auth, "Origin": "https://evil.example", "Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(evil)
+                    raise AssertionError("evil origin")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 403
+
+                leg = ThreadingHTTPServer(("127.0.0.1", 0), app.make_legacy_handler(sy.updater, "secret"))
+                threading.Thread(target=leg.serve_forever, daemon=True).start()
+                lroot = f"http://127.0.0.1:{leg.server_port}"
+                with urllib.request.urlopen(lroot + "/health") as r:
+                    assert json.loads(r.read()) == {"ok": True}
+                try:
+                    urllib.request.urlopen(lroot + "/api/status")
+                    raise AssertionError("legacy auth")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 401 and b"password required" in e.read()
+                lreq = urllib.request.Request(lroot + "/api/status?installed=4.0.0", headers=auth)
+                with urllib.request.urlopen(lreq) as r:
+                    legacy = json.loads(r.read())
+                assert legacy["product"] == "flexplex-installer" and legacy["server"] == "orama-server"
+                assert legacy["installed"] == "4.0.0"
+            finally:
+                sy.state.db.close()
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    print("updater tests OK")
+
+updater_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")
