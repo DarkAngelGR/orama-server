@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
-watchlist-sync
---------------
+Orama Server
+------------
+One service for the Orama TV app. It was Watchlist Sync and the Orama
+installer. The TV still sees product "watchlist-sync" on the library API and
+"flexplex-installer" on the updater API.
+
 Sign in with your Plex account in the web UI, point it at Sonarr (and
 optionally Radarr / Bazarr), and it will keep polling the watchlists of you
 and every friend you share the server with:
@@ -17,30 +21,40 @@ import base64
 import collections
 import gzip
 import hmac
+import io
 import ipaddress
 import json
 import logging
 import os
 import posixpath
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlencode, urlparse, parse_qs
 
 import requests
 
-log = logging.getLogger("watchlist-sync")
+log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLEXTV = "https://plex.tv"
+# TV clients match on these. Do not rename them; "orama-server" is a separate field.
 PRODUCT = "watchlist-sync"
+INSTALLER_PRODUCT = "flexplex-installer"
+SERVER_NAME = "orama-server"
 VERSION = "1.6.0"
+UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
 GUID_KEEP_DAYS = 30
@@ -112,9 +126,16 @@ FIELDS = {
     "cleanup_grace_days": ("CLEANUP_GRACE_DAYS", 2, int),
     "cleanup_keep_tag": ("CLEANUP_KEEP_TAG", "keep", str),
     "cleanup_seasons": ("CLEANUP_SEASONS", False, bool),
+    # Updater. Env vars are the old installer compose file; a saved setting wins.
+    "tv_ip": ("TV_IP", "", str),
+    "auto_install": ("AUTO_INSTALL", False, bool),
+    "check_hours": ("CHECK_HOURS", 6, float),
+    "allow_reinstall": ("ALLOW_REINSTALL", False, bool),
+    "github_token": ("GITHUB_TOKEN", "", str),
+    "github_repo": ("GITHUB_REPO", "DarkAngelGR/orama", str),
 }
 SECRETS = ("plex_token", "sonarr_api_key", "radarr_api_key", "bazarr_api_key", "tmdb_api_key",
-           "ntfy_token", "discord_webhook")
+           "ntfy_token", "discord_webhook", "github_token")
 # Upper bounds for saved integers. A huge interval breaks the main-thread wait.
 _INT_HI = {
     "interval_min": 10080,
@@ -123,18 +144,24 @@ _INT_HI = {
     "cleanup_unplayed_days": 3650,
     "cleanup_grace_days": 90,
 }
+_FLOAT_LO = {"check_hours": 0.25}
+_FLOAT_HI = {"check_hours": 168}
 
 
-def cast(typ, v, default=None, hi=None):
+def cast(typ, v, default=None, hi=None, lo=None):
     if typ is bool:
         return as_bool(v)
-    if typ is int:
+    if typ is int or typ is float:
         try:
             if isinstance(v, bool):
                 raise ValueError
-            n = max(1, int(v))
+            n = typ(v)
         except (ValueError, TypeError, OverflowError):
-            return default if default is not None else 1
+            return default if default is not None else (1 if typ is int else 0.0)
+        if typ is int:
+            n = max(1, n)
+        elif lo is not None:
+            n = max(lo, n)
         return min(n, hi) if hi is not None else n
     return str(v if v is not None else "").strip()
 
@@ -162,6 +189,11 @@ class Settings:
         for key, hi in _INT_HI.items():
             if key in d:
                 d[key] = cast(int, d[key], FIELDS[key][1], hi)
+        for key, lo in _FLOAT_LO.items():
+            if key in d:
+                d[key] = cast(float, d[key], FIELDS[key][1], _FLOAT_HI.get(key), lo)
+        if not d.get("github_repo"):
+            d["github_repo"] = FIELDS["github_repo"][1]
         return d
 
     def update(self, changes):
@@ -171,7 +203,8 @@ class Settings:
                 continue
             if k in SECRETS and v in (None, "") and k != "plex_token":
                 continue  # blank secret in the form = keep the existing one
-            saved[k] = cast(FIELDS[k][2], v, FIELDS[k][1], _INT_HI.get(k))
+            hi = _INT_HI.get(k, _FLOAT_HI.get(k))
+            saved[k] = cast(FIELDS[k][2], v, FIELDS[k][1], hi, _FLOAT_LO.get(k))
         self.state.set("settings", json.dumps(saved))
 
     def public(self):
@@ -622,6 +655,9 @@ def external_num(value):
 # --------------------------------------------------------------------------- http
 def request(session, method, url, retries=4, **kw):
     """HTTP with backoff on 429/5xx and network errors."""
+    headers = dict(kw.get("headers") or {})
+    headers.setdefault("User-Agent", UA)
+    kw["headers"] = headers
     kw.setdefault("timeout", 30)
     r = None
     for attempt in range(retries + 1):
@@ -1553,8 +1589,10 @@ def bazarr_probe(url, key):
 # --------------------------------------------------------------------------- sync
 class Syncer:
     def __init__(self, data_dir):
+        self.data_dir = data_dir
         self.state = State(os.path.join(data_dir, "watchlist-sync.db"))
         self.settings = Settings(self.state)
+        self.updater = Updater(data_dir, self.settings)
         self.client_id = self.state.get("client_id")
         if not self.client_id:
             self.client_id = f"{PRODUCT}-{uuid.uuid4()}"
@@ -3349,7 +3387,7 @@ class Syncer:
             body = {}
         cfg = Config(self.settings.all())
         job = {"ntfy_url": "", "ntfy_token": "", "discord_webhook": "", "title": "watchlist-sync",
-               "body": "Test notification from watchlist-sync.", "poster": ""}
+               "body": "Test notification from Orama Server.", "poster": ""}
         if channel == "ntfy":
             job["ntfy_url"] = str(body.get("ntfy_url") or cfg.ntfy_url).strip()[:500]
             token = str(body.get("ntfy_token") or "").strip()
@@ -3625,6 +3663,458 @@ def origin_allowed(origin, host_header):
     return (u.hostname or "") == (own or "") or _private_host(u.hostname)
 
 
+# --------------------------------------------------------------------------- tv updater
+# Ported from the standalone Orama installer. State stays in DATA_DIR/state.json
+# and the certificate stays in DATA_DIR/apps2samsung/Certificate, so an old
+# installer data directory keeps working beside the watchlist database.
+INSTALLER_VERSION = "1.0.1"
+LOG_MAX = 200
+CERT_ZIP_MAX = 8 * 1024 * 1024
+CERT_FILES_MAX = 40
+CERT_UNPACK_MAX = 16 * 1024 * 1024
+_REPO_OK = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def parse_version(v):
+    """'v0.8.10' -> (0, 8, 10). Non-numeric parts count as 0."""
+    nums = re.findall(r"\d+", v or "")
+    return tuple(int(n) for n in nums[:4]) or (0,)
+
+
+def newer(a, b):
+    """Is version a newer than version b? An unknown b counts as older."""
+    if not a:
+        return False
+    if not b:
+        return True
+    return parse_version(a) > parse_version(b)
+
+
+class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub sends release downloads on to a storage host, which rejects the
+    GitHub token; only send it to the host it was meant for."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urlparse(newurl).hostname != urlparse(req.full_url).hostname:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_github_opener = urllib.request.build_opener(_DropAuthOnRedirect)
+
+
+class InstallError(Exception):
+    pass
+
+
+class Updater:
+    def __init__(self, data_dir, settings):
+        self.data_dir = data_dir
+        self.settings = settings
+        self.state_file = os.path.join(data_dir, "state.json")
+        self.work = os.path.join(data_dir, "work")
+        self.a2s_data = os.path.join(data_dir, "apps2samsung")
+        self.cert_dir = os.path.join(self.a2s_data, "Certificate")
+        self.lock = threading.Lock()
+        self.data = {"installed": "", "installed_at": "", "seen_on_tv": "", "seen_at": "",
+                     "latest": None, "checked_at": "", "check_error": "",
+                     "last": None, "log": [], "cert_covers": None, "cert_detail": ""}
+        self.busy = False
+        self._started = False
+        self._stop = threading.Event()
+        try:
+            with open(self.state_file, encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+        except (OSError, ValueError):
+            pass
+
+    def cfg(self):
+        s = self.settings.all()
+        repo = (s.get("github_repo") or "").strip()
+        if not _REPO_OK.fullmatch(repo):
+            repo = "DarkAngelGR/orama"
+        return {
+            "tv_ip": (s.get("tv_ip") or "").strip(),
+            "repo": repo,
+            "github_api": os.environ.get("GITHUB_API", "https://api.github.com").rstrip("/"),
+            "github_token": s.get("github_token") or "",
+            "check_hours": float(s.get("check_hours") or 6),
+            "auto_install": bool(s.get("auto_install")),
+            "allow_reinstall": bool(s.get("allow_reinstall")),
+            "a2s": os.environ.get("A2S_BIN", "apps2samsung-cli").strip() or "apps2samsung-cli",
+        }
+
+    def save(self):
+        os.makedirs(self.data_dir, exist_ok=True)
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.data, f, indent=1)
+        os.replace(tmp, self.state_file)
+
+    def update(self, **kw):
+        with self.lock:
+            self.data.update(kw)
+            self.save()
+
+    def log_line(self, msg):
+        line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+        log.info("%s", msg)
+        with self.lock:
+            self.data["log"] = (self.data.get("log") or [])[-(LOG_MAX - 1):] + [line]
+            self.save()
+
+    def installed(self):
+        """Best guess of the version on the TV: what Orama last reported, or
+        what this server last put there, whichever is newer."""
+        a, b = self.data.get("seen_on_tv"), self.data.get("installed")
+        return a if newer(a, b) or not b else b
+
+    def note_seen(self, reported):
+        if re.fullmatch(r"\d+(\.\d+){0,3}", reported or ""):
+            if reported != self.data.get("seen_on_tv"):
+                self.update(seen_on_tv=reported, seen_at=now_iso())
+
+    def certificate_present(self):
+        if not os.path.isdir(self.cert_dir):
+            return False
+        for _dir, _dirs, names in os.walk(self.cert_dir):
+            if names:
+                return True
+        return False
+
+    def public(self):
+        with self.lock:
+            d = dict(self.data)
+        cfg = self.cfg()
+        latest = d.get("latest") or None
+        installed = self.installed()
+        present = self.certificate_present()
+        return {
+            "product": INSTALLER_PRODUCT, "version": INSTALLER_VERSION, "server": SERVER_NAME,
+            "repo": cfg["repo"], "tv_ip": cfg["tv_ip"], "auto_install": cfg["auto_install"],
+            "installed": installed, "installed_at": d.get("installed_at", ""),
+            "latest": latest, "checked_at": d.get("checked_at", ""), "check_error": d.get("check_error", ""),
+            "update_available": bool(latest and newer(latest.get("version"), installed)),
+            "busy": self.busy, "last": d.get("last"), "log": (d.get("log") or [])[-30:],
+            "certificate": {
+                "present": present,
+                "covers_tv": d.get("cert_covers") if present else False,
+                "detail": (d.get("cert_detail") or "") if present else "No certificate uploaded.",
+            },
+        }
+
+    def summary(self):
+        """Compact block for the main status page. Same facts, no log."""
+        pub = self.public()
+        latest = pub.get("latest") or {}
+        cert = pub.get("certificate") or {}
+        return {
+            "installed": pub["installed"],
+            "latest": latest.get("version") or "",
+            "notes": (latest.get("notes") or "")[:280],
+            "update_available": pub["update_available"],
+            "busy": pub["busy"],
+            "check_error": pub["check_error"],
+            "tv_ip": pub["tv_ip"],
+            "last": pub["last"],
+            "certificate_present": bool(cert.get("present")),
+        }
+
+    def github(self, url, accept="application/vnd.github+json", timeout=20):
+        cfg = self.cfg()
+        headers = {"Accept": accept, "User-Agent": UA}
+        if cfg["github_token"]:
+            headers["Authorization"] = "Bearer " + cfg["github_token"]
+        return _github_opener.open(urllib.request.Request(url, headers=headers), timeout=timeout)
+
+    def check_latest(self):
+        """Newest published release with a .wgt attached, or raise."""
+        cfg = self.cfg()
+        url = f"{cfg['github_api']}/repos/{cfg['repo']}/releases/latest"
+        try:
+            with self.github(url) as r:
+                rel = json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                if not cfg["github_token"]:
+                    raise RuntimeError(f"no releases found in {cfg['repo']}; if the repo is private, set GITHUB_TOKEN")
+                raise RuntimeError(f"no releases yet in {cfg['repo']} (or GITHUB_TOKEN can't read it)")
+            if e.code == 401:
+                raise RuntimeError("GitHub rejected GITHUB_TOKEN (expired or mistyped?)")
+            if e.code == 403:
+                raise RuntimeError("GitHub rate limit reached; try again later (or set GITHUB_TOKEN)")
+            raise RuntimeError(f"GitHub answered {e.code}")
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise RuntimeError(f"can't reach GitHub ({getattr(e, 'reason', e)})")
+        asset = next((a for a in rel.get("assets", []) if str(a.get("name", "")).endswith(".wgt")), None)
+        if not asset:
+            raise RuntimeError(f"release {rel.get('tag_name')} has no .wgt attached")
+        latest = {
+            "version": (rel.get("tag_name") or "").lstrip("vV"),
+            "tag": rel.get("tag_name"),
+            "name": rel.get("name") or rel.get("tag_name"),
+            "notes": (rel.get("body") or "").strip()[:2000],
+            "published": rel.get("published_at", ""),
+            "url": rel.get("html_url", ""),
+            "asset": asset.get("url") or asset.get("browser_download_url"),
+            "asset_name": asset.get("name"),
+            "size": asset.get("size", 0),
+        }
+        self.update(latest=latest, checked_at=now_iso(), check_error="")
+        return latest
+
+    def safe_check(self):
+        try:
+            return self.check_latest()
+        except Exception as e:  # noqa: BLE001 - reported to the user as-is
+            self.update(checked_at=now_iso(), check_error=str(e))
+            self.log_line(f"update check failed: {e}")
+            return None
+
+    def a2s(self, args, timeout=900):
+        """Run apps2samsung-cli with --json; returns (exit code, JSON result, stderr)."""
+        cfg = self.cfg()
+        cmd = [cfg["a2s"]] + args + ["--json", "--no-browser", "--data-dir", self.a2s_data]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                               env=dict(os.environ, GITHUB_TOKEN=cfg["github_token"]))
+        except FileNotFoundError:
+            raise InstallError("apps2samsung-cli isn't installed (use the Docker image)")
+        except subprocess.TimeoutExpired:
+            raise InstallError(f"apps2samsung-cli {args[0]} timed out")
+        out = (p.stdout or "").strip()
+        result = {}
+        try:
+            result = json.loads(out[out.index("{"):]) if "{" in out else {}
+        except ValueError:
+            pass
+        return p.returncode, result, (p.stderr or "")
+
+    def certificate_covers_tv(self):
+        """Is there a certificate here for this TV? Making one needs a Samsung
+        sign-in in a browser, which a server can't do, so it must be copied in."""
+        cfg = self.cfg()
+        if not cfg["tv_ip"]:
+            raise InstallError("TV_IP isn't set")
+        code, res, err = self.a2s(["cert", "--tv", cfg["tv_ip"]], timeout=120)
+        duid = field(res, "tvDuid")
+        profiles = field(res, "profiles") or []
+        if code != 0 or not duid:
+            msg = field(res, "error") or err.strip().splitlines()[-1:] or ["no answer"]
+            raise InstallError(f"can't reach the TV at {cfg['tv_ip']} ({msg if isinstance(msg, str) else msg[0]}). "
+                               "Is it on, with Developer Mode set to this server's IP address?")
+        for p in profiles:
+            if field(p, "usable") and duid.lower() in [d.lower() for d in field(p, "duids") or []]:
+                return True
+        raise InstallError(f"no Apps2Samsung certificate here covers this TV (DUID {duid}). Copy the Certificate "
+                           "folder from the Apps2Samsung app on your computer into data/apps2samsung/ "
+                           "(see the README)")
+
+    def certificate_check(self):
+        """Ask the CLI whether the saved certificate covers this TV, and remember the answer."""
+        if not self.certificate_present():
+            self.update(cert_covers=False, cert_detail="No certificate uploaded.")
+            return self.public()["certificate"]
+        try:
+            self.certificate_covers_tv()
+        except InstallError as e:
+            self.update(cert_covers=False, cert_detail=str(e))
+        else:
+            self.update(cert_covers=True, cert_detail="This certificate covers the TV.")
+        return self.public()["certificate"]
+
+    def install_certificate(self, blob):
+        """Replace data/apps2samsung/Certificate from a zip of that folder."""
+        if not isinstance(blob, (bytes, bytearray)) or not blob:
+            raise ValueError("upload a .zip of the Certificate folder")
+        if len(blob) > CERT_ZIP_MAX:
+            raise ValueError("certificate zip is too large")
+        try:
+            zf = zipfile.ZipFile(io.BytesIO(blob))
+        except zipfile.BadZipFile:
+            raise ValueError("that file isn't a valid zip")
+        with zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            if not infos:
+                raise ValueError("the zip has no files")
+            if len(infos) > CERT_FILES_MAX:
+                raise ValueError("too many files in the certificate zip")
+            planned = []
+            total = 0
+            for info in infos:
+                if (info.external_attr >> 16) & 0o170000 == 0o120000:
+                    raise ValueError("the zip contains a link")
+                total += info.file_size
+                if total > CERT_UNPACK_MAX:
+                    raise ValueError("uncompressed certificate is too large")
+                raw = info.filename.replace("\\", "/")
+                parts = [p for p in raw.split("/") if p not in ("", ".")]
+                if not parts or any(p == ".." or ":" in p or "\x00" in p or len(p) > 180 for p in parts):
+                    raise ValueError("bad path in the certificate zip")
+                planned.append((info, parts))
+            if planned and all(p[0].lower() == "certificate" for _i, p in planned):
+                planned = [(i, p[1:]) for i, p in planned if p[1:]]
+            if not planned:
+                raise ValueError("the zip has no certificate files")
+            staging = self.cert_dir + ".new"
+            old = self.cert_dir + ".old"
+            shutil.rmtree(staging, ignore_errors=True)
+            os.makedirs(staging, exist_ok=True)
+            root = os.path.abspath(staging)
+            try:
+                for info, parts in planned:
+                    dest = os.path.abspath(os.path.join(root, *parts))
+                    if os.path.normcase(os.path.commonpath([root, dest])) != os.path.normcase(root):
+                        raise ValueError("bad path in the certificate zip")
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zf.open(info) as src, open(dest, "wb") as out:
+                        shutil.copyfileobj(src, out)
+                        if out.tell() > CERT_UNPACK_MAX:
+                            raise ValueError("uncompressed certificate is too large")
+            except Exception:
+                shutil.rmtree(staging, ignore_errors=True)
+                raise
+        os.makedirs(self.a2s_data, exist_ok=True)
+        shutil.rmtree(old, ignore_errors=True)
+        if os.path.isdir(self.cert_dir):
+            os.rename(self.cert_dir, old)
+        os.rename(staging, self.cert_dir)
+        shutil.rmtree(old, ignore_errors=True)
+        self.update(cert_covers=None, cert_detail="Certificate uploaded. Check whether it covers the TV.")
+        return {"ok": True, "present": True, "files": len(planned)}
+
+    def do_install(self, latest):
+        cfg = self.cfg()
+        version = latest["version"]
+        if not cfg["tv_ip"]:
+            raise InstallError("TV_IP isn't set")
+        self.log_line(f"installing Orama {version}")
+        shutil.rmtree(self.work, ignore_errors=True)
+        os.makedirs(self.work)
+        wgt = os.path.join(self.work, f"Orama-{version}.wgt")
+        self.log_line(f"downloading {latest['asset_name']}")
+        try:
+            with self.github(latest["asset"], accept="application/octet-stream", timeout=120) as r, open(wgt, "wb") as f:
+                shutil.copyfileobj(r, f)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise InstallError(f"download failed ({getattr(e, 'reason', e)})")
+        try:
+            with zipfile.ZipFile(wgt) as z:
+                if "config.xml" not in z.namelist():
+                    raise InstallError("the release package has no config.xml")
+        except zipfile.BadZipFile:
+            raise InstallError("the release package isn't a valid .wgt")
+        self.log_line(f"checking the TV at {cfg['tv_ip']} and the certificate")
+        # The install only continues when the TV answers and the certificate covers it.
+        self.certificate_covers_tv()
+        self.log_line("signing and installing (Apps2Samsung)")
+        args = ["install", wgt, "--tv", cfg["tv_ip"]]
+        if cfg["allow_reinstall"]:
+            args.append("--yes")
+        code, res, err = self.a2s(args)
+        if code == 0 and field(res, "ok"):
+            self.update(installed=version, installed_at=now_iso())
+            self.log_line(f"Orama {version} installed" + (" and started" if field(res, "launched") else ""))
+            return
+        msg = field(res, "error") or (err.strip().splitlines() or [f"exit {code}"])[-1]
+        checks = field(field(res, "details") or {}, "checks") or []
+        if checks:
+            msg += ": " + "; ".join(str(field(c, "message") or field(c, "defaultMessageWithDetail") or field(c, "kind")) for c in checks)
+        if code == 3 and not cfg["allow_reinstall"]:
+            msg = re.sub(r"\s*Rerun with --yes[^.]*\.?", "", msg) + " Set ALLOW_REINSTALL=true to let it go ahead."
+        raise InstallError(msg)
+
+    def install_job(self, version=None):
+        try:
+            latest = self.check_latest()
+            if version and latest["version"] != version:
+                raise InstallError(f"{version} isn't the latest release ({latest['version']} is)")
+            self.do_install(latest)
+            self.update(last={"ok": True, "version": latest["version"], "at": now_iso(),
+                              "message": f"Orama {latest['version']} installed"})
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            self.log_line("install failed: " + msg)
+            self.update(last={"ok": False, "version": version or "", "at": now_iso(), "message": msg})
+        finally:
+            self.busy = False
+
+    def start_install(self, version=None):
+        with self.lock:
+            if self.busy:
+                return False
+            self.busy = True
+        threading.Thread(target=self.install_job, args=(version,), daemon=True).start()
+        return True
+
+    def loop(self):
+        """Check GitHub every CHECK_HOURS; install by itself when AUTO_INSTALL is on."""
+        while not self._stop.is_set():
+            cfg = self.cfg()
+            latest = self.safe_check()
+            if latest and cfg["auto_install"] and newer(latest["version"], self.installed()):
+                self.log_line(f"Orama {latest['version']} is out; installing it (AUTO_INSTALL)")
+                self.start_install(latest["version"])
+            self._stop.wait(max(0.25, cfg["check_hours"]) * 3600)
+
+    def start(self):
+        if self._started:
+            return
+        self._started = True
+        self.busy = False
+        cfg = self.cfg()
+        if not cfg["tv_ip"]:
+            self.log_line("TV_IP isn't set: updates can be checked but not installed")
+        threading.Thread(target=self.loop, daemon=True).start()
+
+
+def field(d, name, default=None):
+    """The CLI's JSON may use camelCase or PascalCase."""
+    if not isinstance(d, dict):
+        return default
+    return d.get(name, d.get(name[:1].upper() + name[1:], default))
+
+
+def read_update_body(handler, limit=10000):
+    try:
+        n = int(handler.headers.get("Content-Length") or 0)
+    except (ValueError, TypeError):
+        return None
+    if n < 0:
+        return None
+    raw = handler.rfile.read(min(n, limit)) if n else b"{}"
+    if n > limit:
+        return None
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return None
+    return body
+
+
+def update_status(updater, query):
+    reported = (parse_qs(query).get("installed") or [""])[0]
+    updater.note_seen(reported)
+    return updater.public()
+
+
+def update_install_response(updater, body):
+    version = body.get("version") if isinstance(body, dict) else None
+    if version is not None and not re.fullmatch(r"\d+(\.\d+){0,3}", str(version)):
+        return 400, {"error": "bad version"}
+    if not updater.start_install(None if version is None else str(version)):
+        return 409, {"error": "an install is already running"}
+    return 202, {"started": True}
+
+
 # --------------------------------------------------------------------------- web ui / api
 def recommendation_input(body):
     def genres(values):
@@ -3708,15 +4198,17 @@ def make_handler(syncer, ui_password):
         def _clean_path(self):
             return posixpath.normpath(urlparse(self.path).path)
 
-        def _tv(self):
-            return self._clean_path().startswith("/api/tv")
+        def _cross(self):
+            # The TV app calls /api/tv and the updater. Both are cross-origin.
+            p = self._clean_path()
+            return p.startswith("/api/tv") or p.startswith("/api/updates")
 
         def _cors(self):
             # Only the TV endpoints are cross-origin: a TV app's page isn't served
             # from here. They still require UI_PASSWORD when it is set, and only
             # origins on your own network get an answer (see origin_allowed).
             origin = self.headers.get("Origin")
-            if self._tv() and origin_allowed(origin, self.headers.get("Host")):
+            if self._cross() and origin_allowed(origin, self.headers.get("Host")):
                 self.send_header("Access-Control-Allow-Origin", origin or "*")
                 self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
@@ -3749,7 +4241,9 @@ def make_handler(syncer, ui_password):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
             if ctype.startswith("text/html"):
-                self.send_header("Content-Security-Policy", "default-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self'")
+                self.send_header("Content-Security-Policy",
+                                 "default-src 'self'; script-src 'self'; style-src 'self'; "
+                                 "img-src 'self' data: https:; font-src 'self'; connect-src 'self'")
             self._cors()
             self.end_headers()
             if not is_head:
@@ -3773,7 +4267,7 @@ def make_handler(syncer, ui_password):
             # CORS preflight carries no credentials, so it skips _authed.
             if not self._guard(command=True):
                 return
-            self.send_response(204 if self._tv() else 404)
+            self.send_response(204 if self._cross() else 404)
             self._cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -3791,10 +4285,10 @@ def make_handler(syncer, ui_password):
                 except Exception:
                     pass
             self.send_response(401)
-            if self._tv():
+            if self._cross():
                 self._cors()  # let the TV read the 401 and ask for the password
             else:
-                self.send_header("WWW-Authenticate", 'Basic realm="watchlist-sync"')
+                self.send_header("WWW-Authenticate", 'Basic realm="Orama Server"')
             self.send_header("Content-Length", "0")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -3849,6 +4343,14 @@ def make_handler(syncer, ui_password):
                 return self._send(200 if body.get("status") == "ok" else 503, body)
             if p == "/":
                 return self._send(200, raw=page, ctype="text/html; charset=utf-8")
+            if p in ("/ui.css", "/ui.js"):
+                return self._static(p[1:], "text/css; charset=utf-8" if p.endswith(".css") else "text/javascript; charset=utf-8")
+            if p.startswith("/fonts/"):
+                name = p[len("/fonts/"):]
+                if name in FONT_FILES:
+                    return self._static(os.path.join("fonts", name), "font/woff2")
+            if p == "/api/updates/status":
+                return self._send(200, update_status(syncer.updater, urlparse(self.path).query))
             if p == "/api/status":
                 cfg = Config(syncer.settings.all())
                 return self._send(200, {
@@ -3862,6 +4364,7 @@ def make_handler(syncer, ui_password):
                     "users": syncer.users,
                     "recent": syncer.state.recent(),
                     "action": syncer.get_action(),
+                    "updates": syncer.updater.summary(),
                 })
             if p == "/api/settings":
                 return self._send(200, syncer.settings.public())
@@ -3978,12 +4481,44 @@ def make_handler(syncer, ui_password):
                 return self._send(200, {"done": True, "account": acct})
             self._send(404, {"error": "not found"})
 
+        def _static(self, rel, ctype):
+            path = os.path.join(HERE, rel)
+            if not os.path.isfile(path):
+                return self._send(404, {"error": "not found"})
+            with open(path, "rb") as f:
+                return self._send(200, raw=f.read(), ctype=ctype)
+
+        def _cert_upload(self):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except (ValueError, TypeError):
+                return self._send(400, {"error": "bad content length"})
+            if n <= 0:
+                return self._send(400, {"error": "upload a .zip of the Certificate folder"})
+            if n > CERT_ZIP_MAX:
+                return self._too_large("certificate zip is too large")
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype not in ("application/zip", "application/octet-stream", "application/x-zip-compressed"):
+                # Drop the body so the client sees the 400 instead of a reset.
+                try:
+                    self.rfile.read(n)
+                except OSError:
+                    pass
+                return self._send(400, {"error": "upload a .zip of the Certificate folder"})
+            blob = self.rfile.read(n)
+            try:
+                return self._send(200, syncer.updater.install_certificate(blob))
+            except ValueError as e:
+                return self._send(400, {"error": str(e)})
+
         def do_POST(self):
             if not self._guard(command=True):
                 return
             if not self._authed():
                 return
             p = self._clean_path()
+            if p == "/api/updates/certificate":
+                return self._cert_upload()
             if p == "/api/tv/recommend":
                 return self._recommend()
             try:
@@ -3994,6 +4529,14 @@ def make_handler(syncer, ui_password):
                 return self._send(400, {"error": "bad json"})
             if not isinstance(body, dict):
                 return self._send(400, {"error": "expected a JSON object"})
+            if p == "/api/updates/check":
+                syncer.updater.safe_check()
+                return self._send(200, syncer.updater.public())
+            if p == "/api/updates/install":
+                code, obj = update_install_response(syncer.updater, body)
+                return self._send(code, obj)
+            if p == "/api/updates/certificate/check":
+                return self._send(200, syncer.updater.certificate_check())
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -4174,6 +4717,125 @@ def make_handler(syncer, ui_password):
     return H
 
 
+FONT_FILES = {
+    "manrope-latin-400-normal.woff2", "manrope-latin-500-normal.woff2",
+    "manrope-latin-600-normal.woff2", "manrope-latin-700-normal.woff2",
+    "manrope-latin-800-normal.woff2", "manrope-latin-ext-400-normal.woff2",
+    "manrope-latin-ext-500-normal.woff2", "manrope-latin-ext-600-normal.woff2",
+    "manrope-latin-ext-700-normal.woff2", "manrope-latin-ext-800-normal.woff2",
+}
+
+
+def ui_password():
+    """UI_PASSWORD, or the installer's PASSWORD so an old compose file still locks the API."""
+    return os.environ.get("UI_PASSWORD", "") or os.environ.get("PASSWORD", "")
+
+
+def installer_port():
+    raw = os.environ.get("INSTALLER_PORT", "8790")
+    try:
+        port = int(raw if raw not in (None, "") else 8790)
+    except (TypeError, ValueError):
+        return 8790
+    return port
+
+
+def make_legacy_handler(updater, password):
+    """Old installer paths on INSTALLER_PORT, for TVs that still call port 8790."""
+
+    class Legacy(BaseHTTPRequestHandler):
+        server_version = f"{INSTALLER_PRODUCT}/{INSTALLER_VERSION}"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _cors(self):
+            origin = self.headers.get("Origin")
+            if origin and origin_allowed(origin, self.headers.get("Host")):
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+
+        def _send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if not ctype.endswith("json") else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _authed(self):
+            if not password:
+                return True
+            h = self.headers.get("Authorization", "")
+            if h.startswith("Basic "):
+                try:
+                    _, _, given = base64.b64decode(h[6:]).decode().partition(":")
+                    if hmac.compare_digest(given.encode(), password.encode()):
+                        return True
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            self.send_response(401)
+            if not urlparse(self.path).path.startswith("/api/"):
+                self.send_header("WWW-Authenticate", 'Basic realm="Orama installer"')
+            self.send_header("Content-Type", "application/json")
+            self._cors()
+            self.end_headers()
+            self.wfile.write(b'{"error": "password required"}')
+            return False
+
+        def _guard(self, command=False):
+            if not host_allowed(self.headers.get("Host")):
+                self._send(403, {"error": "unknown host name: open this by its IP address, or add the name to ALLOWED_HOSTS"})
+                return False
+            if command and not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+                self._send(403, {"error": "request from another website refused"})
+                return False
+            return True
+
+        def do_OPTIONS(self):
+            if not self._guard(command=True):
+                return
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/health":
+                return self._send(200, {"ok": True})
+            if not self._guard():
+                return
+            if not self._authed():
+                return
+            if url.path == "/api/status":
+                return self._send(200, update_status(updater, url.query))
+            return self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            url = urlparse(self.path)
+            if not self._guard(command=True):
+                return
+            if not self._authed():
+                return
+            body = read_update_body(self)
+            if body is None:
+                return self._send(400, {"error": "bad JSON"})
+            if url.path == "/api/check":
+                updater.safe_check()
+                return self._send(200, updater.public())
+            if url.path == "/api/install":
+                code, obj = update_install_response(updater, body)
+                return self._send(code, obj)
+            return self._send(404, {"error": "not found"})
+
+    return Legacy
+
+
 # --------------------------------------------------------------------------- main
 def main():
     logging.basicConfig(
@@ -4183,10 +4845,21 @@ def main():
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     syncer = Syncer(os.environ.get("DATA_DIR", "/data"))
+    password = ui_password()
     port = int(os.environ.get("PORT", os.environ.get("STATUS_PORT", "8789")))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, os.environ.get("UI_PASSWORD", "")))
+    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, password))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("Web UI on http://<this-host>:%d", port)
+    log.info("Orama Server on http://<this-host>:%d", port)
+    legacy = installer_port()
+    if legacy and legacy != port:
+        try:
+            leg = ThreadingHTTPServer(("0.0.0.0", legacy), make_legacy_handler(syncer.updater, password))
+        except OSError:
+            log.exception("Legacy updater port %s is not available", legacy)
+        else:
+            threading.Thread(target=leg.serve_forever, daemon=True).start()
+            log.info("Orama Server legacy updater API on port %d", legacy)
+    syncer.updater.start()
 
     once = "--once" in sys.argv
     while True:
