@@ -1,164 +1,199 @@
-# watchlist-sync
+<p align="center">
+  <img src="https://raw.githubusercontent.com/DarkAngelGR/orama/main/assets/brand/lockup-horizontal-light-1920x640.png" alt="Orama" width="420">
+</p>
 
-**Your household's Plex Watchlists, downloaded automatically.** Add a movie or show to
-your Plex Watchlist, from any Plex app, and watchlist-sync hands it to Radarr or Sonarr.
-It reads your friends' Watchlists too, so everyone you share your server with can
-request things without a separate request app.
-
-[![Latest release](https://img.shields.io/github/v/release/DarkAngelGR/watchlist-sync?label=release)](https://github.com/DarkAngelGR/watchlist-sync/releases/latest)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+<h3 align="center">Orama Server. Watchlists, requests, and TV updates in one place.</h3>
 
 <p align="center">
-  <img src="assets/screenshot.png" alt="The watchlist-sync web page: the Plex account, the last sync, users and their Watchlists, and recent requests" width="760">
+  Watchlist to Sonarr and Radarr · Requests from the TV · Orama updates on the Samsung
 </p>
+
+<p align="center">
+  <a href="https://github.com/DarkAngelGR/watchlist-sync/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/DarkAngelGR/watchlist-sync?label=release&labelColor=2A2C31&color=1C1D21&style=for-the-badge"></a>
+  <img alt="Python" src="https://img.shields.io/badge/Python-3.12-1C1D21?labelColor=2A2C31&style=for-the-badge">
+  <img alt="Samsung TV" src="https://img.shields.io/badge/Samsung-TV%20updates-1C1D21?labelColor=2A2C31&style=for-the-badge">
+  <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-1C1D21?labelColor=2A2C31&style=for-the-badge"></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> &nbsp;·&nbsp;
+  <a href="#what-it-does">What it does</a> &nbsp;·&nbsp;
+  <a href="#settings">Settings</a> &nbsp;·&nbsp;
+  <a href="#moving-from-watchlist-sync-and-the-installer">Migration</a> &nbsp;·&nbsp;
+  <a href="#optional-ai-ranking-for-orama">AI ranking</a>
+</p>
+
+<br>
+
+<p align="center">
+  <img src="assets/screenshot.png" alt="Orama Server: sync status, recent titles, and the TV app update" width="900">
+</p>
+
+<br>
+
+**Orama Server** is the companion that runs next to [Orama](https://github.com/DarkAngelGR/orama).
+It was two things: **Watchlist Sync**, and the **Orama installer**. One container does both, and an
+existing Watchlist Sync data folder keeps working.
+
+Sign in with Plex once. Shows from the household's watchlists go to Sonarr, movies go to Radarr,
+and Bazarr is told about them. The same page installs a new Orama release on a Samsung TV.
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h4>Watchlists</h4>
+      Yours and your friends'. Each add is tagged with who asked, so you can see it in Sonarr and Radarr.
+    </td>
+    <td width="33%" valign="top">
+      <h4>From the TV</h4>
+      Search, request, subtitles, collections, and delete. Orama talks to this server on port 8789.
+    </td>
+    <td width="33%" valign="top">
+      <h4>Updates</h4>
+      Check GitHub, then sign and install the .wgt with your Apps2Samsung certificate.
+    </td>
+  </tr>
+</table>
+
+## Quick start
+
+You need Docker, a Plex server you own, and Sonarr and/or Radarr. Host networking is on so the
+server can reach those apps and the TV.
+
+```yaml
+services:
+  orama-server:
+    image: ghcr.io/darkangelgr/orama-server:latest
+    container_name: orama-server
+    network_mode: host
+    environment:
+      - TZ=Europe/London
+      - UI_PASSWORD=change-me
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+```
+
+```sh
+docker compose up -d
+```
+
+Open **http://&lt;server-ip&gt;:8789**.
+
+1. **Sign in with Plex** using the account that owns the server.
+2. Under **Settings**, enter Sonarr (and Radarr, and Bazarr if you use it). Press **Test and load options**, then pick a profile and a folder.
+3. **Save.** The first syncs are a dry run. When the list looks right, untick **Dry run** and save again.
+
+To update: `docker compose pull && docker compose up -d`. Settings, the Plex sign-in and the history live in `./data`.
+
+The same image is published as `ghcr.io/darkangelgr/watchlist-sync` with the same tags, so an old Watchlist Sync compose file keeps updating until you switch the image name.
 
 ## What it does
 
-- **Movies go to Radarr, shows go to Sonarr**, matched by TMDB and TVDB ids, and are
-  searched for right away.
-- **Everyone's Watchlist counts:** the server owner's and every friend's you share the
-  server with. Each title is tagged `plex-<username>` in Sonarr/Radarr, so you can see
-  who asked for what.
-- **Anime is handled as anime:** pick an anime root folder (and profile) under Settings,
-  and shows TheTVDB calls anime, or Japanese animation, are added there as series type
-  *Anime* (absolute episode numbers). Leave it empty and anime is added like any show.
-- **Bazarr is told** to pick up new titles straight away, so subtitles follow.
-- **Dry run first:** it starts by only showing what it *would* add.
-- **Excluding someone** stops syncing their Watchlist and can remove what only they
-  asked for, files included. A preview shows exactly what goes and what stays.
-- **A web page** for signing in with Plex, settings, users and request history.
-  No config files to edit.
+- **Movies go to Radarr, shows go to Sonarr**, by TMDB and TVDB id, and are searched right away.
+- **Everyone's watchlist counts.** Friends set Plex **Privacy › Watchlist** to **Friends**. The People page shows who is readable and who is still private.
+- **Anime** can use its own folder and profile. Leave those empty and anime is added like any other show.
+- **Bazarr** is told to pick up new titles, and the TV can search and download subtitles through it.
+- **Requests** from Orama on Jellyfin go straight to Sonarr or Radarr. On Plex, a watchlist add syncs right away.
+- **Disk cleanup** can remove titles this server added after they are watched, or after nobody plays them. It stays off until you turn a rule on.
+- **TV updates** watch the Orama releases and install the `.wgt` on a Samsung TV with Apps2Samsung.
 
-## Getting started
+Removing a title from a watchlist does not delete it. Excluding someone can. The dialog shows what would go and what stays. Only titles this server added are ever deleted.
 
-You need Docker, a Plex Media Server you own, and Sonarr and/or Radarr.
+## Settings
 
-1. Save this as `docker-compose.yml` in a new folder (or download the one in this repo):
+Values saved on the page win over the environment. `UI_PASSWORD` locks the page and the TV API
+(HTTP Basic, any username; the TV sends `flexplex:<password>`). The installer's `PASSWORD` is
+accepted as the same thing.
 
-   ```yaml
-   services:
-     watchlist-sync:
-       image: ghcr.io/darkangelgr/watchlist-sync:latest
-       container_name: watchlist-sync
-       network_mode: host
-       environment:
-         - TZ=Europe/London        # your time zone
-         - UI_PASSWORD=change-me   # optional, recommended
-       volumes:
-         - ./data:/data
-       restart: unless-stopped
-   ```
+| Variable | Default | |
+| --- | --- | --- |
+| `UI_PASSWORD` | (none) | Password for the page and the API. `PASSWORD` works too. |
+| `PORT` | `8789` | Web UI and API |
+| `TZ` | (container) | Time zone |
+| `SYNC_INTERVAL_MINUTES` | `15` | How often to read watchlists |
+| `DRY_RUN` | `true` | Show what would be added, and add nothing |
+| `SONARR_URL` / `SONARR_API_KEY` | | Sonarr |
+| `RADARR_URL` / `RADARR_API_KEY` | | Radarr, optional |
+| `BAZARR_URL` / `BAZARR_API_KEY` | | Bazarr, optional |
+| `TMDB_API_KEY` | | Trending shows on Orama's Discover row |
+| `NTFY_URL` / `NTFY_TOKEN` | | ntfy topic, token optional |
+| `DISCORD_WEBHOOK` | | Discord webhook |
+| `TV_IP` | | Samsung TV address. Required to install. |
+| `AUTO_INSTALL` | `false` | Install a new release when the TV answers |
+| `CHECK_HOURS` | `6` | How often to look for a release |
+| `ALLOW_REINSTALL` | `false` | Let Apps2Samsung remove and reinstall. This erases Orama's settings and sign-in on the TV. |
+| `GITHUB_REPO` | `DarkAngelGR/orama` | Where releases come from |
+| `GITHUB_TOKEN` | | Read-only token, only if that repo is private |
+| `INSTALLER_PORT` | `8790` | Old installer paths for TVs that still call port 8790. Set `0` to turn it off. |
+| `ALLOWED_HOSTS` | | Extra host names, comma-separated |
+| `A2S_BIN` | `apps2samsung-cli` | Installer binary, if it is not on `PATH` |
 
-2. Start it: `docker compose up -d`
-3. Open **http://&lt;server-ip&gt;:8789** and:
-   1. **Sign in with Plex** using the account that owns the server. Plex's own sign-in
-      page opens; there's nothing to copy.
-   2. Under **Settings**, enter the Sonarr address and API key (Sonarr › Settings ›
-      General), press **Test & load options**, and pick a quality profile and root folder.
-      Do the same for Radarr, and for Bazarr if you use it.
-   3. **Save.** The first syncs are a dry run: **Last sync** shows what would be added.
-      When it looks right, untick **Dry run** and save again.
+To pin the Apps2Samsung CLI, build with `docker compose build --build-arg A2S_VERSION=v3.0.0-beta`.
+The default is the newest release that includes the command-line tool.
 
-To update: `docker compose pull && docker compose up -d`. Settings, the Plex sign-in
-and the history live in `./data`.
+### Certificate
 
-<details>
-<summary><b>Build it yourself instead</b></summary>
+Installing needs the certificate Apps2Samsung already made for your TV. On the computer where
+you use Apps2Samsung, copy the **Certificate** folder from its data directory
+(Windows: `%APPDATA%\Apps2Samsung`, Linux and macOS: `~/.config/Apps2Samsung`) into
+`data/apps2samsung/Certificate` on the server. Or zip that folder and upload it under **Updates**.
+The zip is size-limited and is unpacked only inside that directory.
 
-```sh
-git clone https://github.com/DarkAngelGR/watchlist-sync.git
-cd watchlist-sync
-# in docker-compose.yml, swap the image: line for build: .
-docker compose up -d --build
-```
-</details>
+On the TV, Developer Mode's host PC IP stays **this server's** address.
 
-## Friends' Watchlists
+### TV API
 
-Only your sign-in is needed. Each friend has to allow it once: in their Plex account,
-**Privacy › Watchlist** set to **Friends** (or wider). The **Users** card shows whose
-Watchlist is readable and who still has theirs private. Managed Plex Home users (no
-plex.tv account of their own) don't have a Watchlist Plex shares, so they aren't covered.
+Library calls stay on port 8789 and still report `"product": "watchlist-sync"`.
+Updater calls report `"product": "flexplex-installer"` and `"server": "orama-server"`.
 
-## Excluding someone
+| | |
+| --- | --- |
+| `GET /api/updates/status?installed=X.Y.Z` | Installed version, latest release, whether an update is waiting, busy, last result, log, certificate |
+| `POST /api/updates/check` | Look for a release now. Returns the same object. |
+| `POST /api/updates/install` | Body `{"version": "1.2.3"}` optional. `202` started, `409` already busy, `400` bad version. |
 
-In **Users**, press **Exclude…** next to a name. Before anything happens, you see:
+Port 8790 still serves the old paths: `GET /health`, `GET /api/status`, `POST /api/check`, `POST /api/install`.
 
-- **What gets deleted:** titles watchlist-sync added *only* because of that person,
-  removed from Sonarr/Radarr **with their files**. Untick this to just stop syncing
-  their Watchlist.
-- **What's kept:** titles someone else also asked for or still has listed. Those stay;
-  only the person's `plex-<name>` tag is removed.
+Cross-origin calls are allowed from the TV app and from other devices on your network, not from other websites.
 
-Anything that was in your library before watchlist-sync is never deleted. In dry run
-nothing is deleted at all. **Include again** brings the person back on the next sync.
+## Moving from Watchlist Sync and the installer
 
-## How it behaves
+1. Point the compose file at `ghcr.io/darkangelgr/orama-server:latest` and name the service `orama-server`. The old `watchlist-sync` image name receives the same updates if you have not switched yet.
+2. Keep the existing `./data` volume. The database and settings files are unchanged.
+3. Copy the installer's `data/apps2samsung` folder (the one that contains `Certificate`) into this data volume, so you have `data/apps2samsung/Certificate`.
+4. Move `TV_IP`, `AUTO_INSTALL`, `CHECK_HOURS`, `ALLOW_REINSTALL`, `GITHUB_REPO` and `GITHUB_TOKEN` onto this service. `PASSWORD` still works; `UI_PASSWORD` is the name used here.
+5. Start it, then remove the old installer container. Developer Mode on the TV already points at this machine. Leave it.
 
-- Each title is handled once. Delete something from Sonarr/Radarr yourself and it
-  isn't re-added just because it's still on a Watchlist.
-- Removing a title from a Watchlist doesn't delete it from your library.
-- It syncs every 15 minutes by default (Settings), or right away with **Sync now**.
-- The Plex sign-in is refreshed daily so it doesn't expire.
-- Settings can be pre-filled with environment variables (see `.env.example`); values
-  saved on the web page win.
+Old Orama builds that call port 8790 keep working. New builds use port 8789 and `/api/updates/`.
 
 ## Security
 
-The web page stores your Plex sign-in and Sonarr/Radarr API keys, so:
+Set a password. Keep the server on your home network or a VPN such as Tailscale. It refuses
+requests that another website could make through your browser, and it only answers to an IP
+address or a local name (`nas.local`, a bare machine name, a Tailscale `*.ts.net` name). Add any
+other name to `ALLOWED_HOSTS`.
 
-- Set `UI_PASSWORD` (any username works in the browser prompt).
-- Keep it on your home network or a VPN such as Tailscale. Don't expose it to the
-  internet through a reverse proxy or tunnel.
+API keys are not sent to the browser. A blank secret field on the page keeps the saved value.
 
-It also refuses requests that another website could make through your browser:
-commands are only accepted from its own page, the Orama TV app, or other devices on
-your network, and it only answers to an IP address or a local name (`nas.local`,
-a bare machine name, a Tailscale `*.ts.net` name). If you reach it by another name,
-for example behind a reverse proxy, add that name to `ALLOWED_HOSTS`
-(comma-separated) in the environment.
+## Notifications
 
-Your API keys never leave the container: the web page and the TV endpoints below only
-ever see what's been requested, not the keys.
+Optional. ntfy and Discord can hear about an add, a finished download, a failure, or a cleanup.
+Each channel has a **Send test** button. Dry run writes the message to the log instead of sending it.
 
-## Orama (Samsung TV)
+## Disk cleanup
 
-[Orama](https://github.com/DarkAngelGR/orama), a Plex and Jellyfin player for Samsung TVs,
-works with watchlist-sync. On Plex, you can search Plex's whole catalog from the TV and add
-titles to your Watchlist, and watchlist-sync syncs right away. On Jellyfin, which has no
-Watchlist, Orama searches through Sonarr/Radarr instead and **Request** adds the title
-directly, with the same profiles, folders and anime handling as a Watchlist add.
-Orama's **Discover** rows (trending, recommended for you) come from Radarr's Discover; add a free
-[TMDB API key](https://www.themoviedb.org/settings/api) under Settings to include trending TV shows. Orama also shows download progress,
-lists the parts of a collection you don't have yet, shows upcoming episodes, searches
-Bazarr for subtitles, and can delete titles from Sonarr/Radarr. It finds watchlist-sync by itself when it runs on the same machine as
-Plex or Jellyfin (port 8789).
+Off until you turn a rule on under **Settings**. Once a day the page lists titles this server
+added, with size and why, and a **Keep** button. It warns, waits the grace period, then deletes
+the files. Nothing still on a watchlist, playing, added too recently, tagged with the keep tag,
+or on the Keep list is deleted.
 
-<details>
-<summary><b>TV endpoints</b></summary>
+## Uptime
 
-These are the only endpoints that allow cross-origin calls. They need `UI_PASSWORD`
-(HTTP Basic, any username) when it's set.
+`GET /health` is a fast `{"ok": true}` with no password. Docker's healthcheck uses it.
 
-| Endpoint | What it does |
-| --- | --- |
-| `GET /api/tv` | Version, what's set up, and whether Sonarr/Radarr answer |
-| `POST /api/tv/sync` | Start a sync now (after a Watchlist add) |
-| `GET /api/tv/queue` | What Sonarr/Radarr are downloading, per movie/series, plus recent adds still being searched for |
-| `GET /api/tv/collection?tmdb=ID` | The Radarr collection a movie belongs to, every part, and which ones you have |
-| `GET /api/tv/upcoming?days=7` | Episodes airing in the next days (Sonarr's calendar) that aren't downloaded yet |
-| `GET /api/tv/subtitles?kind=movie\|episode&…` | Search Bazarr for subtitles (`tmdb`/`imdb` for a movie; the show's `tvdb` plus `season` and `episode`; optional `lang`). Returns a token and the results |
-| `POST /api/tv/subtitles/download` | `{token, index}`: download one of those results through Bazarr. Bazarr's own subtitle ids never leave watchlist-sync |
-| `GET /api/tv/lookup?kind=movie\|show&q=TEXT` (or `&id=ID`) | Search Radarr/Sonarr's lookup (or one TMDB/TVDB id). Each result says whether it's already there: `have`, `requested` or `none` |
-| `GET /api/tv/discover` | Titles you don't have yet: trending, popular and recommended movies (Radarr's Discover, no key needed) and trending shows (with a TMDB key) |
-| `POST /api/tv/recommend` | Rank a shortlist from Orama and return up to three title IDs and reasons. Requires `UI_PASSWORD` and a configured AI model |
-| `POST /api/tv/request` | `{kind: "movie"\|"show", tmdb\|tvdb, user}`: add it to Radarr/Sonarr like a Watchlist add would (nothing in dry run) |
-| `POST /api/tv/search-again` | Search for missing files on a tracked title using its TMDB or TVDB ID. Requires `UI_PASSWORD` |
-| `POST /api/tv/auto-fetch` | Request one missing movie using `{tmdb, triggerId}` and the household’s auto-fetch policy |
-| `GET /api/tv/auto-fetch` | Check the outcome for an automatic request using `tmdb` and `triggerId` |
-| `POST /api/tv/log` | Report TV app errors, warnings, and performance entries (`{"level": "error"\|"warn"\|"perf", "message", "where", "version", "device"}`). Bounded (last 200 per category) and rate limited (30/min per IP, excess dropped with 204), secrets redacted, displayed in admin UI |
-| `POST /api/tv/delete` | `{kind: "movie"\|"show", tmdb\|tvdb, imdb}`: delete from Radarr/Sonarr with files (nothing in dry run). It isn't re-added while it stays on the same Watchlists; adding it to a Watchlist again later brings it back |
-</details>
+`GET /health/full` is for an uptime monitor. It has no password, it is rate-limited, and the JSON
+has no secrets. `200` means ok. `503` means degraded or down.
 
 ### Optional AI ranking for Orama
 
@@ -172,105 +207,14 @@ or requestable titles. A hosted model provider receives that selection. The reco
 ranks titles from the shortlist and returns picks and reasons. Plex Watchlist sync operates
 independently of the model.
 
-### Optional movie auto-fetch
-
-Set a `UI_PASSWORD` and enable **Allow movie auto-fetch** in Watchlist Sync’s settings. Each
-viewer can then opt in under **Settings › Auto-fetch movies** on the TV. Watchlist Sync accepts
-up to one automatic movie request per rolling seven days for the household. It checks the
-configured Radarr library folder for at least 50 GiB free by default. Adjust the minimum in the
-companion’s settings.
-
-Auto-fetch uses the configured Radarr quality profile and search-on-add policy. Turn off
-**Allow movie auto-fetch** to disable automatic requests across the household. Dry run also
-prevents automatic writes. Manual movie and series requests are available from the TV.
-
-## Notifications
-
-Optional. When a title is added, a download fails or stalls, or Sonarr/Radarr imports a
-file, watchlist-sync can post to [ntfy](https://ntfy.sh) and a Discord webhook. Set them
-under **Settings › Notifications**, or with `NTFY_URL`, `NTFY_TOKEN`, `DISCORD_WEBHOOK`,
-`NOTIFY_ADDED`, `NOTIFY_DOWNLOADED`, `NOTIFY_FAILED` and `NOTIFY_CLEANUP` (see `.env.example`). Values saved
-on the page win. Each channel has a **Send test** button.
-
-`NTFY_URL` is the topic URL, for example `https://ntfy.sh/mytopic` or a self-hosted topic.
-`NTFY_TOKEN` is the optional bearer token for a protected topic. `DISCORD_WEBHOOK` is the
-webhook URL Discord gives you. Both secrets are stored like the Sonarr API key: the page
-only shows that one is set, and a blank field keeps the saved value.
-
-- **Added** is a sync or a TV request that put a title in Sonarr/Radarr, including who
-  requested it. A poster is attached when the channel can show one.
-- **Downloaded** is read from Sonarr and Radarr history (`downloadFolderImported`) each
-  sync. The first run remembers the current history and does not replay it. Episodes of
-  one series in the same sync are a single message.
-- **Failed** is a title that could not be added, or a download that is failed or stalled
-  in the queue. Each title is reported once for that failure, not on every sync.
-- **Cleanup** is the disk-cleanup warning (`Will delete in 2 days: …`) and the note of
-  how much space a delete freed. Turn it off with `NOTIFY_CLEANUP`.
-
-Dry run writes the message to the log instead of sending it. Messages go out in the
-background with a short timeout and a few retries. A delivery problem does not stop a sync,
-and a restart does not send the same one again.
-
-## Disk cleanup
-
-Separate from the daily database tidy. Off until you turn a rule on under
-**Settings › Disk cleanup**. Once a day, watchlist-sync builds a list of titles it
-added and shows them on the page (title, size, why, last watched) with a **Keep**
-button. It sends a cleanup notification, waits the grace period (2 days unless you
-change it), then deletes.
-
-- **Watched:** a movie, or an ended show whose every episode has been watched, once
-  that has been true for N days and the title is at least N days old.
-- **Unplayed:** a title nobody has played, N days after it was added.
-- **Seasons:** a season of a show that is still airing, once that season is watched.
-  Sonarr unmonitors the season and deletes its episode files. The rest of the show stays.
-
-Watch state comes from the owner's Plex server: active sessions, and
-`/status/sessions/history/all` matched to accounts. When Plex does not say who
-watched what, a title counts as watched once **you** have watched it, and the page
-says so. Library `viewCount` fills in plays the history feed does not list.
-
-It will not delete anything that is still on a watchlist, playing in Plex, added
-inside the rule's N days, tagged in Sonarr/Radarr with the keep tag (default
-`keep`), or on the Keep list. Titles that were already in your library are left
-alone. A delete is the same Arr delete-with-files path as a TV delete, and the
-title is marked deleted so it is not downloaded again. Dry run only logs it.
-The page shows the space that was freed.
-
-## Uptime
-
-Docker's healthcheck calls `GET /health`. That stays a fast, unauthenticated
-`{"ok": true}` and does not ask Plex, Sonarr, Radarr, or Bazarr anything.
-
-`GET /health/full` is for an uptime monitor. It is unauthenticated, rate-limited
-(30 requests a minute per address), and caches each service check for about 30
-seconds so a monitor cannot hammer Plex or the Arr apps. The JSON has no secrets,
-URLs, or hostnames. A service is listed only when it is configured. `status` is
-`ok`, `degraded`, or `down`. The HTTP status is 200 for `ok` and 503 otherwise.
-
-- `down`: every configured service failed its check.
-- `degraded`: one configured service failed, the last sync reported errors, or the
-  last successful sync is older than three sync intervals. Change that multiple
-  with **Stale sync after N intervals** in Settings, or `HEALTH_STALE_FACTOR`.
-
-In [Uptime Kuma](https://github.com/louislam/uptime-kuma), add an **HTTP(s)** monitor:
-
-1. URL: `http://<server-ip>:8789/health/full`
-2. Heartbeat interval: 60 seconds (a shorter interval just hits the cache).
-3. Accepted status codes: `200`. A 503 marks the check down.
-4. Leave the monitor on your own network. The endpoint has no password.
-
-Use `/health` for Docker. Use `/health/full` when you want to know that a sync
-actually succeeded.
-
 ## For developers
 
-`app.py` is the whole service (Python standard library plus `requests`); `ui.html` is the
-web page; `python test_app.py` runs the tests against fake Plex/Sonarr/Radarr servers.
+`app.py` is the service (Python standard library plus `requests`). `ui.html`, `ui.css` and `ui.js`
+are the page. `python test_app.py` runs the tests against fake Plex, Sonarr and Radarr.
 Releases are published when `VERSION` in `app.py` changes on `main`.
 
 ## License
 
 [MIT](LICENSE) © 2026 Aggelos (DarkAngelGR).
 
-Not affiliated with or endorsed by Plex, Inc., Sonarr, Radarr or Bazarr.
+Not affiliated with or endorsed by Plex, Inc., Sonarr, Radarr, Bazarr, or Samsung.
