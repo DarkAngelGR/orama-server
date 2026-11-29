@@ -51,8 +51,8 @@ function renderStatus(st) {
   else { hero.textContent = "Syncing every " + st.interval_min + " min"; lead.textContent = "Watchlists are going to Sonarr and Radarr."; }
 
   const b = $("#banner");
-  if (st.problem) { b.classList.remove("hidden"); b.innerHTML = "<strong>Almost there.</strong> " + esc(st.problem); }
-  else if (st.dry_run) { b.classList.remove("hidden"); b.innerHTML = "<strong>Dry run is on.</strong> Nothing is being added yet. Check the list, then untick Dry run in Settings."; }
+  // A setup problem is already the headline; the banner is for dry run.
+  if (st.dry_run && !st.problem) { b.classList.remove("hidden"); b.innerHTML = "<strong>Dry run is on.</strong> Nothing is being added yet. Check the list, then untick Dry run in Settings."; }
   else b.classList.add("hidden");
 
   const ac = st.action, box = $("#actionBox");
@@ -69,6 +69,7 @@ function renderStatus(st) {
   } else box.classList.add("hidden");
 
   const a = st.account;
+  $("#syncBtn").disabled = !a || !!st.running;
   $("#acctBox").innerHTML = a
     ? `<div class="acct">${a.thumb ? `<img src="${esc(a.thumb)}" alt="">` : ""}<div><div><strong>${esc(a.username)}</strong></div>
        <div class="small muted">Signed in. Reading your watchlist and your friends'.</div></div></div>
@@ -78,7 +79,7 @@ function renderStatus(st) {
   if (a) $("#logoutBtn").onclick = logout; else $("#loginBtn").onclick = login;
 
   const r = st.last_run || {};
-  if (r.skipped) $("#runBox").innerHTML = `<span class="muted">${esc(r.skipped)}</span>`;
+  if (r.skipped) $("#runBox").innerHTML = r.skipped === st.problem ? "" : `<span class="muted">${esc(r.skipped)}</span>`;
   else if (r.started) {
     const verb = r.dry_run ? "Would add" : "Added";
     const list = [...(r.added_series||[]), ...(r.added_movies||[])];
@@ -108,8 +109,12 @@ function renderStatus(st) {
     ? `<div class="err">${esc(up.check_error)}</div>`
     : `<div>On the TV <strong>${esc(onTv)}</strong></div><div class="small muted">Latest ${esc(latestVer || "not checked")}</div>`;
   const ib = $("#ovInstall");
-  ib.disabled = !latestVer || up.busy;
-  ib.textContent = up.busy ? "Installing…" : (up.update_available ? "Install " + latestVer : "Install");
+  // Install only when there is something new and a TV to send it to.
+  ib.classList.toggle("hidden", !up.busy && !up.update_available);
+  ib.disabled = !latestVer || up.busy || !up.tv_ip;
+  ib.textContent = up.busy ? "Installing…" : "Install " + latestVer;
+  if (!up.check_error && latestVer && !up.update_available && !up.busy) card.innerHTML += `<div class="small ok">Up to date</div>`;
+  else if (!up.check_error && up.update_available && !up.tv_ip) card.innerHTML += `<div class="small muted">Set the TV address in Settings to install.</div>`;
 
   if (st.users && st.users.length) {
     const note = {ok:"", private:"Watchlist is private. They need to set Watchlist visibility to Friends in their Plex privacy settings", excluded:"Excluded in settings"};
@@ -227,7 +232,7 @@ function paintUpdates(s) {
   $("#upLatest").textContent = s.latest ? s.latest.version : "—";
   $("#upNotes").textContent = s.latest && s.latest.notes ? s.latest.notes : "";
   const b = $("#upInstall");
-  b.disabled = s.busy || !s.latest;
+  b.disabled = s.busy || !s.latest || !s.tv_ip;
   b.textContent = s.busy ? "Installing…" : s.latest ? (s.update_available ? "Install " + s.latest.version : "Reinstall " + s.latest.version) : "Install";
   const m = $("#upMsg");
   if (s.busy) { m.className = "small"; m.textContent = "Working. The app on the TV will close and reopen."; }

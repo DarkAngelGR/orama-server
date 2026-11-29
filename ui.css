@@ -40,8 +40,11 @@ button { cursor: pointer; }
   background: var(--bg);
   border-right: 1px solid var(--line);
 }
-.mark { width: 44px; height: 44px; margin: 0 8px 18px; }
-.mark svg { width: 44px; height: 44px; display: block; }
+.brand { display: flex; align-items: center; gap: 12px; margin: 0 8px 22px; }
+.mark { width: 40px; height: 40px; flex: none; }
+.brand-name { font: 800 20px/1 Manrope; letter-spacing: -0.02em; }
+.brand-name span { display: block; margin-top: 4px; font: 700 11px/1 Manrope; letter-spacing: 0.18em; text-transform: uppercase; color: var(--gold); }
+.mark svg { width: 40px; height: 40px; display: block; }
 .rail a {
   display: flex; align-items: center; gap: 12px;
   min-height: 48px; padding: 8px 12px; border-radius: 14px;
@@ -67,7 +70,9 @@ h1 { margin: 0 0 8px; font-weight: 800; font-size: 40px; letter-spacing: -0.03em
   display: inline-block; background: var(--raised-2); border: 1px solid var(--line);
   border-radius: 14px; padding: 12px 16px; cursor: pointer;
 }
-h2.gap { margin-top: 18px; }
+h2.gap, .card h2.gap { margin-top: 26px; }
+#recentBox { margin-top: 4px; }
+#runBox + h2.eyebrow { margin-top: 28px; }
 
 .stats { display: flex; flex-wrap: wrap; gap: 28px; margin: 8px 0 22px; }
 .stat .n { font: 800 42px/1 Manrope; letter-spacing: -0.03em; color: var(--gold); }
@@ -138,8 +143,10 @@ input[type=text], input[type=password], input[type=number], select {
 }
 .checks { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .checks label { color: var(--text); display: flex; gap: 8px; align-items: center; }
-fieldset { border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px 6px; margin: 0 0 14px; min-width: 0; }
-legend { padding: 0 6px; font-weight: 700; }
+fieldset { background: var(--raised); border: 1px solid var(--line); border-radius: 16px; padding: 20px 20px 10px; margin: 0 0 16px; min-width: 0; }
+legend { float: left; width: 100%; padding: 0; margin: 0 0 16px; font: 700 13px/1 Manrope; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); }
+legend .muted { margin-left: 6px; letter-spacing: 0.04em; text-transform: none; font-weight: 600; color: var(--dim); }
+legend + * { clear: both; }
 .testline { min-height: 1.2em; margin: -4px 0 10px; font-size: 13px; }
 .ok { color: var(--ok); } .bad { color: var(--danger); }
 .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
@@ -171,7 +178,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
     flex-direction: row; align-items: stretch; gap: 0;
     padding: 4px 2px 6px; border-right: 0; border-top: 1px solid var(--line);
   }
-  .mark { display: none; }
+  .brand { display: none; }
   .rail a {
     flex: 1 1 0; min-width: 0; flex-direction: column; justify-content: center;
     gap: 2px; padding: 4px 1px; font-size: 9px; font-weight: 700; letter-spacing: 0;
