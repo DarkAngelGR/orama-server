@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/DarkAngelGR/watchlist-sync/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/DarkAngelGR/watchlist-sync?label=release&labelColor=2A2C31&color=1C1D21&style=for-the-badge"></a>
+  <a href="https://github.com/DarkAngelGR/orama-server/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/DarkAngelGR/orama-server?label=release&labelColor=2A2C31&color=1C1D21&style=for-the-badge"></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.12-1C1D21?labelColor=2A2C31&style=for-the-badge">
   <img alt="Samsung TV" src="https://img.shields.io/badge/Samsung-TV%20updates-1C1D21?labelColor=2A2C31&style=for-the-badge">
   <a href="LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/license-MIT-1C1D21?labelColor=2A2C31&style=for-the-badge"></a>
