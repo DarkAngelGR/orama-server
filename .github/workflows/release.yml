@@ -65,7 +65,7 @@ jobs:
       - name: Publish the release
         if: steps.v.outputs.exists != 'true'
         run: |
-          git log -1 --pretty=%B | grep -vE '^(Co-Authored-By|Claude-Session):' > notes.md
+          git log -1 --pretty=%B | grep -vE '^Co-Authored-By:' > notes.md
           printf '\n```\ndocker pull %s:%s\n```\n' "$IMAGE" "$V" >> notes.md
           gh release create "v$V" --title "watchlist-sync $V" --notes-file notes.md --target "$GITHUB_SHA"
         env:
