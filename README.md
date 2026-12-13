@@ -145,6 +145,7 @@ These are the only endpoints that allow cross-origin calls. They need `UI_PASSWO
 | `GET /api/tv` | Version, what's set up, and whether Sonarr/Radarr answer |
 | `POST /api/tv/sync` | Start a sync now (after a Watchlist add) |
 | `GET /api/tv/queue` | What Sonarr/Radarr are downloading, per movie/series, plus recent adds still being searched for |
+| `GET /api/tv/library?kind=movie\|show` | Read-only list of tracked titles, sorted by title. Omit `kind` to include both configured libraries. Movies include `tmdb` and `hasFile`. Shows include `tvdb`, `episodeFileCount` and `episodeCount`. |
 | `GET /api/tv/collection?tmdb=ID` | The Radarr collection a movie belongs to, every part, and which ones you have |
 | `GET /api/tv/upcoming?days=7` | Episodes airing in the next days (Sonarr's calendar) that aren't downloaded yet |
 | `GET /api/tv/subtitles?kind=movie\|episode&…` | Search Bazarr for subtitles (`tmdb`/`imdb` for a movie; the show's `tvdb` plus `season` and `episode`; optional `lang`). Returns a token and the results |

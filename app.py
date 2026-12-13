@@ -953,6 +953,34 @@ class Syncer:
                 "radarr_ok": self._reachable(cfg.radarr), "sonarr_ok": self._reachable(cfg.sonarr),
                 "dry_run": cfg.dry_run, "signed_in": bool(cfg.plex_token)}
 
+    def tv_library(self, kind=None):
+        """List titles tracked by Radarr and Sonarr, including titles waiting for files."""
+        cfg = Config(self.settings.all())
+        items = []
+        for item_kind, name, arr_cfg, path in (("movie", "Radarr", cfg.radarr, "/movie"),
+                                               ("show", "Sonarr", cfg.sonarr, "/series")):
+            if kind is not None and kind != item_kind:
+                continue
+            if not arr_cfg.enabled:
+                if kind == item_kind:
+                    raise LookupError(f"{name} isn't set up in watchlist-sync")
+                continue
+            rows = Arr(name, arr_cfg).get(path)
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise requests.RequestException("invalid library response")
+            for row in rows:
+                item = {"title": row.get("title") or "?", "year": row.get("year") or None,
+                        "kind": item_kind, "monitored": bool(row.get("monitored"))}
+                if item_kind == "movie":
+                    item.update(tmdb=row.get("tmdbId"), hasFile=bool(row.get("hasFile")))
+                else:
+                    stats = row.get("statistics") or {}
+                    item.update(tvdb=row.get("tvdbId"), episodeFileCount=stats.get("episodeFileCount") or 0,
+                                episodeCount=stats.get("episodeCount") or 0)
+                items.append(item)
+        items.sort(key=lambda item: item["title"].casefold())
+        return {"items": items}
+
     # -- downloads in progress, for Orama (GET /api/tv/queue)
     QUEUE_TTL = 4           # seconds; the TV asks every 5 s
     SEARCHING_DAYS = 3      # titles added this recently, with nothing downloaded yet, show as "Searching"
@@ -1662,6 +1690,18 @@ def make_handler(syncer, ui_password):
                 return self._send(200, syncer.tv_info())
             if p == "/api/tv/queue":
                 return self._send(200, syncer.tv_queue())
+            if p == "/api/tv/library":
+                qs = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+                kind = qs.get("kind", [None])[0]
+                if kind not in (None, "movie", "show"):
+                    return self._send(400, {"error": "kind must be movie or show"})
+                try:
+                    return self._send(200, syncer.tv_library(kind))
+                except LookupError as e:
+                    return self._send(409, {"error": str(e)})
+                except requests.RequestException:
+                    service = {"movie": "Radarr", "show": "Sonarr"}.get(kind, "Radarr/Sonarr")
+                    return self._send(502, {"error": f"Couldn't read the {service} library"})
             if p == "/api/tv/collection":
                 qs = parse_qs(urlparse(self.path).query)
                 try:

@@ -294,6 +294,74 @@ import base64 as b64
 auth = {"Authorization": "Basic " + b64.b64encode(b"tv:pw").decode()}
 assert raw("/api/tv", headers=auth, server=b2)[0] == 200
 assert raw("/api/tv/sync", "OPTIONS", server=b2)[0] == 204         # preflight needs no password
+
+# --- library inventory: authenticated, read-only, with a small response
+from unittest.mock import patch
+library_path = "/api/tv/library"
+library_calls = []
+library_settings = s.settings.all()
+library_movies = [
+    {"title": "Zodiac", "year": 2007, "tmdbId": 1949, "monitored": True, "hasFile": False},
+    {"title": "arrival", "year": 2016, "tmdbId": 329865, "monitored": False, "hasFile": True,
+     "images": [{"coverType": "poster"}, {"coverType": "fanart"}], "overview": "Movie overview",
+     "path": "/movies/Arrival"},
+]
+library_shows = [
+    {"title": "Severance", "year": 2022, "tvdbId": 371980, "monitored": True,
+     "statistics": {"episodeFileCount": 9, "episodeCount": 10, "totalEpisodeCount": 19},
+     "images": [{"coverType": "poster"}], "overview": "Show overview"},
+    {"title": "Black Mirror", "year": 2011, "tvdbId": 253463, "monitored": False, "statistics": None},
+]
+
+def library_fake(self, method, url, **kwargs):
+    library_calls.append(url)
+    assert method == "GET" and not kwargs.get("params")
+    if url == "http://localhost:7878/api/v3/movie":
+        assert self.headers["X-Api-Key"] == library_settings["radarr_api_key"]
+        return Resp(body=library_movies)
+    assert url == "http://localhost:8989/api/v3/series"
+    assert self.headers["X-Api-Key"] == library_settings["sonarr_api_key"]
+    return Resp(body=library_shows)
+
+def library_call(query=""):
+    req = urllib.request.Request(b2 + library_path + query, headers=auth)
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+movies = [
+    {"title": "arrival", "year": 2016, "kind": "movie", "tmdb": 329865, "monitored": False, "hasFile": True},
+    {"title": "Zodiac", "year": 2007, "kind": "movie", "tmdb": 1949, "monitored": True, "hasFile": False},
+]
+shows = [
+    {"title": "Black Mirror", "year": 2011, "kind": "show", "tvdb": 253463, "monitored": False,
+     "episodeFileCount": 0, "episodeCount": 0},
+    {"title": "Severance", "year": 2022, "kind": "show", "tvdb": 371980, "monitored": True,
+     "episodeFileCount": 9, "episodeCount": 10},
+]
+with patch.object(requests.Session, "request", library_fake):
+    assert raw(library_path, server=b2)[0] == 401
+    assert raw(library_path, "POST", headers=auth, server=b2)[0] == 404
+    assert library_call("?kind=book")[0] == library_call("?kind=")[0] == 400
+    assert library_calls == []
+    assert library_call() == (200, {"items": movies[:1] + shows + movies[1:]})
+    assert library_calls == ["http://localhost:7878/api/v3/movie", "http://localhost:8989/api/v3/series"]
+    library_calls.clear()
+    assert library_call("?kind=show") == (200, {"items": shows})
+    assert library_calls == ["http://localhost:8989/api/v3/series"]
+    library_calls.clear()
+    assert library_call("?kind=movie") == (200, {"items": movies})
+    assert library_calls == ["http://localhost:7878/api/v3/movie"]
+    with patch.object(s.settings, "all", return_value={**library_settings, "sonarr_url": ""}):
+        assert library_call() == (200, {"items": movies})
+        assert library_call("?kind=show")[0] == 409
+
+with patch.object(app.Arr, "get", side_effect=requests.HTTPError("upstream private details")):
+    code, body = library_call("?kind=movie")
+    assert code == 502 and "Radarr" in body["error"] and "private details" not in body["error"], (code, body)
+
 srv2.shutdown()
 
 # --- download progress for FlexPlex: Radarr + Sonarr queues, grouped, plus "searching"
