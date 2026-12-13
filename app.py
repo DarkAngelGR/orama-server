@@ -969,12 +969,18 @@ class Syncer:
             if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
                 raise requests.RequestException("invalid library response")
             for row in rows:
-                item = {"title": row.get("title") or "?", "year": row.get("year") or None,
+                title = row.get("title")
+                if title is not None and not isinstance(title, str):
+                    raise requests.RequestException("invalid library title")
+                item = {"title": title or "?", "year": row.get("year") or None,
                         "kind": item_kind, "monitored": bool(row.get("monitored"))}
                 if item_kind == "movie":
                     item.update(tmdb=row.get("tmdbId"), hasFile=bool(row.get("hasFile")))
                 else:
-                    stats = row.get("statistics") or {}
+                    stats = row.get("statistics")
+                    if stats is not None and not isinstance(stats, dict):
+                        raise requests.RequestException("invalid series statistics")
+                    stats = stats or {}
                     item.update(tvdb=row.get("tvdbId"), episodeFileCount=stats.get("episodeFileCount") or 0,
                                 episodeCount=stats.get("episodeCount") or 0)
                 items.append(item)

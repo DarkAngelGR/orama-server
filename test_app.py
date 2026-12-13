@@ -362,6 +362,14 @@ with patch.object(app.Arr, "get", side_effect=requests.HTTPError("upstream priva
     code, body = library_call("?kind=movie")
     assert code == 502 and "Radarr" in body["error"] and "private details" not in body["error"], (code, body)
 
+invalid_json = requests.Response()
+invalid_json.status_code = 200
+invalid_json._content = b"invalid JSON"
+for malformed in (Resp(body={}), Resp(body=[None]), Resp(body=[{"title": 123}]),
+                  Resp(body=[{"title": "Severance", "statistics": [9, 10]}]), invalid_json):
+    with patch.object(requests.Session, "request", side_effect=[Resp(body=library_movies), malformed]):
+        assert library_call() == (502, {"error": "Couldn't read the Radarr/Sonarr library"})
+
 srv2.shutdown()
 
 # --- download progress for FlexPlex: Radarr + Sonarr queues, grouped, plus "searching"
