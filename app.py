@@ -3067,7 +3067,8 @@ class Syncer:
                 except (requests.RequestException, ValueError, TypeError):
                     return 0
             workers = min(self.PERSON_EXT_WORKERS, len(shows))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
                 futs = {pool.submit(fill_tvdb, row): row for row in shows}
                 try:
                     for fut in as_completed(futs, timeout=self.PERSON_EXT_BUDGET):
@@ -3082,6 +3083,9 @@ class Syncer:
                             row["tvdb"] = 0
                     else:
                         row["tvdb"] = 0
+            finally:
+                # Never wait for stragglers: the TV gives up after 15 s.
+                pool.shutdown(wait=False, cancel_futures=True)
         result = {
             "name": raw.get("name") or name,
             "biography": raw.get("biography") or "",
