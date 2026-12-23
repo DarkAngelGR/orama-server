@@ -3470,5 +3470,89 @@ def updater_tests():
 
 updater_tests()
 
+def person_lookup_tests():
+    prev_get = requests.get
+    tmdb_hits = []
+
+    def person_get(url, params=None, headers=None, timeout=None):
+        tmdb_hits.append((url, dict(params or {}), dict(headers or {})))
+        if url.endswith("/search/person"):
+            assert params.get("query") == "Tom Hanks"
+            return Resp(body={"results": [
+                {"id": 31, "name": "Tom Hanks", "popularity": 40},
+                {"id": 99, "name": "Someone Else"},
+            ]})
+        if url.endswith("/person/31"):
+            assert params.get("append_to_response") == "combined_credits"
+            return Resp(body={
+                "id": 31, "name": "Tom Hanks", "biography": "An actor.",
+                "birthday": "1956-07-09", "deathday": None, "place_of_birth": "Concord, California, USA",
+                "combined_credits": {
+                    "cast": [
+                        {"id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-07-06",
+                         "poster_path": "/fg.jpg", "popularity": 50, "overview": "Run.", "adult": False},
+                        {"id": 857, "media_type": "movie", "title": "Saving Private Ryan", "release_date": "1998-07-24",
+                         "poster_path": "/spr.jpg", "popularity": 40, "adult": False},
+                        {"id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-07-06",
+                         "poster_path": "/fg.jpg", "popularity": 50, "adult": False},
+                        {"id": 1396, "media_type": "tv", "name": "Band of Brothers", "first_air_date": "2001-09-09",
+                         "poster_path": "/bob.jpg", "popularity": 30, "adult": False},
+                        {"id": 1, "media_type": "movie", "title": "Hidden", "adult": True, "release_date": "2000-01-01"},
+                    ],
+                    "crew": [
+                        {"id": 857, "media_type": "movie", "title": "Saving Private Ryan", "release_date": "1998-07-24",
+                         "poster_path": "/spr.jpg", "popularity": 40, "adult": False},
+                    ],
+                },
+            })
+        if url.endswith("/tv/1396/external_ids"):
+            return Resp(body={"tvdb_id": 81189})
+        raise AssertionError("unexpected TMDB " + url)
+
+    requests.get = person_get
+    s.settings.update({"tmdb_api_key": "v3key"})
+    s.__dict__.pop("_person_cache", None)
+    try:
+        call("/api/tv/person"); raise AssertionError("expected 400")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    try:
+        call("/api/tv/person?tmdb=-1"); raise AssertionError("expected 400")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    try:
+        call("/api/tv/person?q=bad%2Fname"); raise AssertionError("expected 400")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    body = call("/api/tv/person?tmdb=31")
+    assert body["name"] == "Tom Hanks" and body["birthday"] == "1956-07-09"
+    assert body["birthplace"] == "Concord, California, USA" and body["biography"] == "An actor."
+    assert "v3key" not in json.dumps(body)
+    titles = [c["title"] for c in body["credits"]]
+    assert titles == ["Band of Brothers", "Saving Private Ryan", "Forrest Gump"], titles
+    show = body["credits"][0]
+    assert show["kind"] == "show" and show["tvdb"] == 81189 and show["tmdb"] == 1396
+    assert body["credits"][2]["poster"].endswith("/w342/fg.jpg")
+    assert tmdb_hits[0][1].get("api_key") == "v3key"
+    cached = call("/api/tv/person?tmdb=31")
+    assert cached == body and len([h for h in tmdb_hits if h[0].endswith("/person/31")]) == 1
+    tmdb_hits.clear()
+    by_name = call("/api/tv/person?q=Tom%20Hanks")
+    assert by_name["tmdb"] == 31 and by_name["credits"][0]["title"] == "Band of Brothers"
+    saved = s.settings._saved()
+    saved["tmdb_api_key"] = ""
+    s.state.set("settings", json.dumps(saved))
+    s.__dict__.pop("_person_cache", None)
+    try:
+        call("/api/tv/person?tmdb=31"); raise AssertionError("expected 409")
+    except urllib.error.HTTPError as e:
+        assert e.code == 409
+        err = json.loads(e.read())
+        assert "TMDB" in err["error"] and "v3key" not in json.dumps(err)
+    requests.get = prev_get
+    print("person lookup tests OK")
+
+person_lookup_tests()
+
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

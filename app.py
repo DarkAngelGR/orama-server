@@ -2917,6 +2917,97 @@ class Syncer:
             self._discover_cache = (time.time(), res)
         return res
 
+    # -- a person from TMDB, for Orama's actor page (GET /api/tv/person)
+    PERSON_TTL = 6 * 3600
+    PERSON_CREDITS = 40
+
+    def tv_person(self, tmdb=0, name=""):
+        """Biography, birth data and film/TV credits for a person. Looks up by
+        TMDB id when given, otherwise by name. The TMDB key stays on this server."""
+        cfg = Config(self.settings.all())
+        key = cfg.tmdb_key
+        if not key:
+            raise LookupError("TMDB isn't set up")
+        cache_key = ("id", int(tmdb)) if tmdb else ("name", name.lower())
+        with self.cache_lock:
+            cache = self.__dict__.setdefault("_person_cache", {})
+            hit = cache.get(cache_key)
+            if hit and time.time() - hit[0] < self.PERSON_TTL:
+                return hit[1]
+        pid = int(tmdb) if tmdb else 0
+        if not pid:
+            found = self._tmdb(key, "/search/person", query=name, include_adult="false")
+            hits = dicts((found or {}).get("results") if isinstance(found, dict) else [])
+            want = name.lower()
+            pick = next((x for x in hits if str(x.get("name") or "").lower() == want), hits[0] if hits else None)
+            pid = int(pick["id"]) if pick and pick.get("id") else 0
+            if not pid:
+                result = {"name": name, "biography": "", "birthday": "", "deathday": "",
+                          "birthplace": "", "tmdb": 0, "credits": []}
+                with self.cache_lock:
+                    cache[cache_key] = (time.time(), result)
+                return result
+        raw = self._tmdb(key, "/person/" + str(pid), append_to_response="combined_credits")
+        if not isinstance(raw, dict):
+            raw = {}
+        credits = raw.get("combined_credits") if isinstance(raw.get("combined_credits"), dict) else {}
+        rows = []
+        seen = set()
+        for group in (credits.get("cast") or [], credits.get("crew") or []):
+            for x in dicts(group):
+                media = x.get("media_type")
+                if media not in ("movie", "tv") or x.get("adult"):
+                    continue
+                cid = x.get("id")
+                if not cid:
+                    continue
+                mark = media + ":" + str(cid)
+                if mark in seen:
+                    continue
+                seen.add(mark)
+                date = (x.get("release_date") if media == "movie" else x.get("first_air_date")) or ""
+                year = int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+                kind = "movie" if media == "movie" else "show"
+                rows.append({
+                    "kind": kind,
+                    "title": (x.get("title") if kind == "movie" else x.get("name")) or "?",
+                    "year": year,
+                    "tmdb": int(cid),
+                    "tvdb": 0,
+                    "imdb": "",
+                    "poster": self.TMDB_IMG + "w342" + x["poster_path"] if x.get("poster_path") else "",
+                    "popularity": float(x.get("popularity") or 0),
+                    "overview": x.get("overview") or "",
+                    "certification": "",
+                    "_date": date,
+                })
+        rows.sort(key=lambda r: (r["_date"] or "", r["popularity"]), reverse=True)
+        rows = rows[:self.PERSON_CREDITS]
+        for row in rows:
+            row.pop("_date", None)
+            if row["kind"] != "show":
+                continue
+            try:
+                ext = self._tmdb(key, "/tv/" + str(row["tmdb"]) + "/external_ids")
+                tvdb = ext.get("tvdb_id") if isinstance(ext, dict) else None
+                row["tvdb"] = int(tvdb) if tvdb else 0
+            except (requests.RequestException, ValueError, TypeError):
+                row["tvdb"] = 0
+        result = {
+            "name": raw.get("name") or name,
+            "biography": raw.get("biography") or "",
+            "birthday": (raw.get("birthday") or "")[:10],
+            "deathday": (raw.get("deathday") or "")[:10],
+            "birthplace": raw.get("place_of_birth") or "",
+            "tmdb": pid,
+            "credits": rows,
+        }
+        with self.cache_lock:
+            cache[cache_key] = (time.time(), result)
+            if pid:
+                cache[("id", pid)] = (time.time(), result)
+        return result
+
     def tv_request(self, kind, ext_id, user="", *, cfg=None, arr=None, root=None):
         """Add a movie to Radarr or a show to Sonarr, the way a watchlist add
         would (same profiles, folders, anime handling and search)."""
@@ -4436,6 +4527,26 @@ def make_handler(syncer, ui_password):
                     return self._send(200, syncer.tv_discover())
                 except requests.RequestException as e:
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Radarr: ")})
+            if p == "/api/tv/person":
+                qs = parse_qs(urlparse(self.path).query)
+                q = lambda k, d="": (qs.get(k) or [d])[0]
+                try:
+                    tmdb = int(q("tmdb", "0") or 0)
+                    if tmdb < 0:
+                        raise ValueError
+                except ValueError:
+                    return self._send(400, {"error": "bad tmdb id"})
+                name = q("q").strip()[:120]
+                if not tmdb and not name:
+                    return self._send(400, {"error": "tmdb or q needed"})
+                if name and not re.match(r"^[\w .,'’\-]+$", name, re.UNICODE):
+                    return self._send(400, {"error": "bad name"})
+                try:
+                    return self._send(200, syncer.tv_person(tmdb, name))
+                except LookupError as e:
+                    return self._send(409, {"error": str(e)})
+                except requests.RequestException as e:
+                    return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="TMDB: ")})
             if p == "/api/tv/subtitles":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
