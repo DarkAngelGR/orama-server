@@ -39,7 +39,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlencode, urlparse, parse_qs
@@ -2920,15 +2920,82 @@ class Syncer:
     # -- a person from TMDB, for Orama's actor page (GET /api/tv/person)
     PERSON_TTL = 6 * 3600
     PERSON_CREDITS = 40
+    PERSON_CACHE_MAX = 200
+    PERSON_EXT_WORKERS = 4
+    PERSON_EXT_BUDGET = 8
 
-    def tv_person(self, tmdb=0, name=""):
+    def _person_cache_put(self, cache, cache_key, result, pid=0):
+        now = time.time()
+        for k in [k for k, (at, _) in cache.items() if now - at >= self.PERSON_TTL]:
+            cache.pop(k, None)
+        cache[cache_key] = (now, result)
+        if pid:
+            cache[("id", pid)] = (now, result)
+        extra = len(cache) - self.PERSON_CACHE_MAX
+        if extra > 0:
+            for k in sorted(cache, key=lambda k: cache[k][0])[:extra]:
+                cache.pop(k, None)
+
+    def _credit_year(self, item):
+        date = (item.get("release_date") or item.get("first_air_date") or "") if isinstance(item, dict) else ""
+        return int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else 0
+
+    def _credit_title(self, item):
+        if not isinstance(item, dict):
+            return ""
+        return str(item.get("title") or item.get("name") or "").strip().lower()
+
+    def _hint_matches(self, item, title, year):
+        if not title or self._credit_title(item) != title.lower():
+            return False
+        got = self._credit_year(item)
+        return not year or not got or got == int(year)
+
+    def _known_for_hint(self, hit, title, year):
+        for item in dicts(hit.get("known_for") if isinstance(hit, dict) else []):
+            if self._hint_matches(item, title, year):
+                return True
+        return False
+
+    def _person_has_hint(self, key, pid, title, year):
+        try:
+            raw = self._tmdb(key, "/person/" + str(pid), append_to_response="combined_credits")
+        except requests.RequestException:
+            return False
+        credits = raw.get("combined_credits") if isinstance(raw, dict) and isinstance(raw.get("combined_credits"), dict) else {}
+        for group in (credits.get("cast") or [], credits.get("crew") or []):
+            for item in dicts(group):
+                if self._hint_matches(item, title, year):
+                    return True
+        return False
+
+    def _pick_person(self, key, name, title="", year=0):
+        found = self._tmdb(key, "/search/person", query=name, include_adult="false")
+        hits = dicts((found or {}).get("results") if isinstance(found, dict) else [])
+        want = name.lower()
+        exact = [x for x in hits if str(x.get("name") or "").lower() == want and x.get("id")]
+        if title:
+            hinted = [x for x in exact if self._known_for_hint(x, title, year)]
+            if len(hinted) == 1:
+                return hinted[0]
+            if len(exact) > 1:
+                confirmed = [x for x in exact[:4] if self._person_has_hint(key, x["id"], title, year)]
+                if len(confirmed) == 1:
+                    return confirmed[0]
+                return None
+        if len(exact) == 1:
+            return exact[0]
+        return None
+
+    def tv_person(self, tmdb=0, name="", title="", year=0):
         """Biography, birth data and film/TV credits for a person. Looks up by
         TMDB id when given, otherwise by name. The TMDB key stays on this server."""
         cfg = Config(self.settings.all())
         key = cfg.tmdb_key
         if not key:
             raise LookupError("TMDB isn't set up")
-        cache_key = ("id", int(tmdb)) if tmdb else ("name", name.lower())
+        year = int(year) if year else 0
+        cache_key = ("id", int(tmdb)) if tmdb else ("name", name.lower(), (title or "").lower(), year)
         with self.cache_lock:
             cache = self.__dict__.setdefault("_person_cache", {})
             hit = cache.get(cache_key)
@@ -2936,18 +3003,21 @@ class Syncer:
                 return hit[1]
         pid = int(tmdb) if tmdb else 0
         if not pid:
-            found = self._tmdb(key, "/search/person", query=name, include_adult="false")
-            hits = dicts((found or {}).get("results") if isinstance(found, dict) else [])
-            want = name.lower()
-            pick = next((x for x in hits if str(x.get("name") or "").lower() == want), hits[0] if hits else None)
+            pick = self._pick_person(key, name, title, year) if name else None
             pid = int(pick["id"]) if pick and pick.get("id") else 0
             if not pid:
                 result = {"name": name, "biography": "", "birthday": "", "deathday": "",
                           "birthplace": "", "tmdb": 0, "credits": []}
                 with self.cache_lock:
-                    cache[cache_key] = (time.time(), result)
+                    self._person_cache_put(cache, cache_key, result)
                 return result
-        raw = self._tmdb(key, "/person/" + str(pid), append_to_response="combined_credits")
+        try:
+            raw = self._tmdb(key, "/person/" + str(pid), append_to_response="combined_credits")
+        except requests.HTTPError as e:
+            resp = getattr(e, "response", None)
+            if tmdb and name and resp is not None and getattr(resp, "status_code", 0) == 404:
+                return self.tv_person(0, name, title, year)
+            raise
         if not isinstance(raw, dict):
             raw = {}
         credits = raw.get("combined_credits") if isinstance(raw.get("combined_credits"), dict) else {}
@@ -2966,12 +3036,12 @@ class Syncer:
                     continue
                 seen.add(mark)
                 date = (x.get("release_date") if media == "movie" else x.get("first_air_date")) or ""
-                year = int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+                credit_year = int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
                 kind = "movie" if media == "movie" else "show"
                 rows.append({
                     "kind": kind,
                     "title": (x.get("title") if kind == "movie" else x.get("name")) or "?",
-                    "year": year,
+                    "year": credit_year,
                     "tmdb": int(cid),
                     "tvdb": 0,
                     "imdb": "",
@@ -2983,16 +3053,35 @@ class Syncer:
                 })
         rows.sort(key=lambda r: (r["_date"] or "", r["popularity"]), reverse=True)
         rows = rows[:self.PERSON_CREDITS]
+        shows = []
         for row in rows:
             row.pop("_date", None)
-            if row["kind"] != "show":
-                continue
-            try:
-                ext = self._tmdb(key, "/tv/" + str(row["tmdb"]) + "/external_ids")
-                tvdb = ext.get("tvdb_id") if isinstance(ext, dict) else None
-                row["tvdb"] = int(tvdb) if tvdb else 0
-            except (requests.RequestException, ValueError, TypeError):
-                row["tvdb"] = 0
+            if row["kind"] == "show":
+                shows.append(row)
+        if shows:
+            def fill_tvdb(row):
+                try:
+                    ext = self._tmdb(key, "/tv/" + str(row["tmdb"]) + "/external_ids")
+                    tvdb = ext.get("tvdb_id") if isinstance(ext, dict) else None
+                    return int(tvdb) if tvdb else 0
+                except (requests.RequestException, ValueError, TypeError):
+                    return 0
+            workers = min(self.PERSON_EXT_WORKERS, len(shows))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {pool.submit(fill_tvdb, row): row for row in shows}
+                try:
+                    for fut in as_completed(futs, timeout=self.PERSON_EXT_BUDGET):
+                        futs[fut]["tvdb"] = fut.result()
+                except FuturesTimeout:
+                    pass
+                for fut, row in futs.items():
+                    if fut.done() and not fut.cancelled():
+                        try:
+                            row["tvdb"] = fut.result()
+                        except Exception:
+                            row["tvdb"] = 0
+                    else:
+                        row["tvdb"] = 0
         result = {
             "name": raw.get("name") or name,
             "biography": raw.get("biography") or "",
@@ -3003,9 +3092,7 @@ class Syncer:
             "credits": rows,
         }
         with self.cache_lock:
-            cache[cache_key] = (time.time(), result)
-            if pid:
-                cache[("id", pid)] = (time.time(), result)
+            self._person_cache_put(cache, cache_key, result, pid)
         return result
 
     def tv_request(self, kind, ext_id, user="", *, cfg=None, arr=None, root=None):
@@ -4537,12 +4624,19 @@ def make_handler(syncer, ui_password):
                 except ValueError:
                     return self._send(400, {"error": "bad tmdb id"})
                 name = q("q").strip()[:120]
+                title = q("title").strip()[:200]
+                try:
+                    year = int(q("year", "0") or 0)
+                    if year < 0:
+                        raise ValueError
+                except ValueError:
+                    return self._send(400, {"error": "bad year"})
                 if not tmdb and not name:
                     return self._send(400, {"error": "tmdb or q needed"})
-                if name and not re.match(r"^[\w .,'’\-]+$", name, re.UNICODE):
+                if name and any(ord(c) < 32 or ord(c) == 127 for c in name):
                     return self._send(400, {"error": "bad name"})
                 try:
-                    return self._send(200, syncer.tv_person(tmdb, name))
+                    return self._send(200, syncer.tv_person(tmdb, name, title, year))
                 except LookupError as e:
                     return self._send(409, {"error": str(e)})
                 except requests.RequestException as e:

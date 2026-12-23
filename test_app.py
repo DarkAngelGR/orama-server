@@ -24,7 +24,9 @@ class Resp:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise requests.HTTPError(str(self.status_code))
+            err = requests.HTTPError(str(self.status_code))
+            err.response = self
+            raise err
 
 
 USERS_XML = b'<MediaContainer><User id="1" title="Maria" username="maria"/><User id="2" title="nikos" username="nikos"/></MediaContainer>'
@@ -3477,11 +3479,13 @@ def person_lookup_tests():
     def person_get(url, params=None, headers=None, timeout=None):
         tmdb_hits.append((url, dict(params or {}), dict(headers or {})))
         if url.endswith("/search/person"):
-            assert params.get("query") == "Tom Hanks"
-            return Resp(body={"results": [
-                {"id": 31, "name": "Tom Hanks", "popularity": 40},
-                {"id": 99, "name": "Someone Else"},
-            ]})
+            query = params.get("query")
+            if query == "Tom Hanks":
+                return Resp(body={"results": [
+                    {"id": 31, "name": "Tom Hanks", "popularity": 40},
+                    {"id": 99, "name": "Someone Else"},
+                ]})
+            return Resp(body={"results": []})
         if url.endswith("/person/31"):
             assert params.get("append_to_response") == "combined_credits"
             return Resp(body={
@@ -3521,7 +3525,7 @@ def person_lookup_tests():
     except urllib.error.HTTPError as e:
         assert e.code == 400
     try:
-        call("/api/tv/person?q=bad%2Fname"); raise AssertionError("expected 400")
+        call("/api/tv/person?q=bad%0Aname"); raise AssertionError("expected 400")
     except urllib.error.HTTPError as e:
         assert e.code == 400
     body = call("/api/tv/person?tmdb=31")
@@ -3539,6 +3543,11 @@ def person_lookup_tests():
     tmdb_hits.clear()
     by_name = call("/api/tv/person?q=Tom%20Hanks")
     assert by_name["tmdb"] == 31 and by_name["credits"][0]["title"] == "Band of Brothers"
+    tmdb_hits.clear()
+    punk = call("/api/tv/person?q=P%21nk")
+    assert punk["tmdb"] == 0 and punk["credits"] == []
+    amp = call("/api/tv/person?q=Penn%20%26%20Teller")
+    assert amp["tmdb"] == 0
     saved = s.settings._saved()
     saved["tmdb_api_key"] = ""
     s.state.set("settings", json.dumps(saved))
@@ -3553,6 +3562,111 @@ def person_lookup_tests():
     print("person lookup tests OK")
 
 person_lookup_tests()
+
+def person_review_tests():
+    import threading
+    prev_get = requests.get
+    tmdb_hits = []
+    active = {"n": 0, "max": 0}
+    lock = threading.Lock()
+
+    def person_get(url, params=None, headers=None, timeout=None):
+        tmdb_hits.append((url, dict(params or {})))
+        if url.endswith("/search/person"):
+            query = params.get("query")
+            if query == "Alex Smith":
+                return Resp(body={"results": [
+                    {"id": 11, "name": "Alex Smith", "known_for": [
+                        {"title": "Wrong Film", "release_date": "2001-01-01"},
+                    ]},
+                    {"id": 22, "name": "Alex Smith", "known_for": [
+                        {"title": "Local Film", "release_date": "2018-05-01"},
+                    ]},
+                    {"id": 33, "name": "Someone Else"},
+                ]})
+            if query == "Only One":
+                return Resp(body={"results": [
+                    {"id": 44, "name": "Only One"},
+                    {"id": 55, "name": "Someone Else"},
+                ]})
+            if query == "No Exact":
+                return Resp(body={"results": [
+                    {"id": 66, "name": "Almost Exact", "popularity": 99},
+                ]})
+            return Resp(body={"results": []})
+        if url.endswith("/person/404"):
+            return Resp(code=404, body={"status_code": 34})
+        if "/person/" in url:
+            pid = int(url.rsplit("/", 1)[-1])
+            names = {11: "Alex Smith", 22: "Alex Smith", 44: "Only One", 31: "Tom Hanks"}
+            shows = []
+            if pid == 31:
+                shows = [
+                    {"id": 1000 + i, "media_type": "tv", "name": "Show %d" % i,
+                     "first_air_date": "2001-01-0%d" % ((i % 9) + 1), "popularity": 10, "adult": False}
+                    for i in range(6)
+                ]
+            return Resp(body={
+                "id": pid, "name": names.get(pid, "Person"), "biography": "Bio",
+                "birthday": "1970-01-01", "combined_credits": {"cast": shows, "crew": []},
+            })
+        m = re.search(r"/tv/(\d+)/external_ids$", url)
+        if m:
+            with lock:
+                active["n"] += 1
+                active["max"] = max(active["max"], active["n"])
+            time.sleep(0.05)
+            with lock:
+                active["n"] -= 1
+            return Resp(body={"tvdb_id": int(m.group(1)) + 50})
+        raise AssertionError("unexpected TMDB " + url)
+
+    requests.get = person_get
+    s.settings.update({"tmdb_api_key": "v3key"})
+    s.__dict__.pop("_person_cache", None)
+    try:
+        hinted = call("/api/tv/person?q=Alex%20Smith&title=Local%20Film&year=2018")
+        assert hinted["tmdb"] == 22, hinted
+        s.__dict__.pop("_person_cache", None)
+        ambiguous = call("/api/tv/person?q=Alex%20Smith")
+        assert ambiguous["tmdb"] == 0 and ambiguous["credits"] == []
+        s.__dict__.pop("_person_cache", None)
+        unique = call("/api/tv/person?q=Only%20One")
+        assert unique["tmdb"] == 44
+        s.__dict__.pop("_person_cache", None)
+        blind = call("/api/tv/person?q=No%20Exact")
+        assert blind["tmdb"] == 0
+        s.__dict__.pop("_person_cache", None)
+        stale = call("/api/tv/person?tmdb=404&q=Only%20One")
+        assert stale["tmdb"] == 44, stale
+
+        s.__dict__.pop("_person_cache", None)
+        tmdb_hits.clear()
+        active["n"] = active["max"] = 0
+        started = time.time()
+        many = call("/api/tv/person?tmdb=31")
+        elapsed = time.time() - started
+        shows = [c for c in many["credits"] if c["kind"] == "show"]
+        assert len(shows) == 6, shows
+        assert all(c["tvdb"] == c["tmdb"] + 50 for c in shows), shows
+        assert active["max"] > 1, active
+        assert elapsed < 0.25, elapsed
+
+        now = time.time()
+        cache = {("id", i): (now - 100000, {"tmdb": i}) for i in range(30)}
+        cache.update({("id", 10000 + i): (now, {"tmdb": 10000 + i}) for i in range(210)})
+        s._person_cache = cache
+        s.tv_person(31)
+        stored = s._person_cache
+        assert ("id", 31) in stored
+        assert all((k[1] >= 10000) or k == ("id", 31) for k in stored), list(stored)[:5]
+        assert len(stored) <= 200, len(stored)
+    finally:
+        requests.get = prev_get
+        s.__dict__.pop("_person_cache", None)
+    print("person review tests OK")
+
+person_review_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")
