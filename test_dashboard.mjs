@@ -1101,6 +1101,43 @@ assert($("#hhNightList").textContent.includes("Inception"),
 assert(!$("#hhNightList").textContent.includes("Stale Night"),
   "Out-of-order Movie Night results must be ignored");
 
+let stalePeerProfiles = hhMembers.slice();
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/tv/watchlist/session") {
+    return jsonResponse({ok: true, profile});
+  }
+  if (pathName === "/api/tv/household/profiles") {
+    return jsonResponse({ok: true, me: {profile: "srv:ada", name: "Ada", shared: true, saved_count: 2},
+      profiles: stalePeerProfiles, shared_count: stalePeerProfiles.length});
+  }
+  if (pathName.startsWith("/api/tv/household/list")) {
+    return jsonResponse({ok: true, items: []});
+  }
+  if (pathName.startsWith("/api/tv/household/movie-night")) {
+    return jsonResponse({error: "That profile is not shared with the household"}, 403);
+  }
+});
+await vm.runInContext("loadHousehold()", sandbox);
+await flush();
+await wait(20);
+assert($("#hhNightProfiles").querySelector("input[value='srv:bea']"),
+  "Movie Night must still show the previously shared peer before the stale run");
+$("#hhNightProfiles").querySelector("input[value='srv:bea']").checked = true;
+stalePeerProfiles = [{profile: "srv:ada", name: "Ada", shared: true, is_me: true, saved_count: 2}];
+$("#hhNightRunBtn").click();
+await wait(30);
+await flush();
+assert(vm.runInContext("wlToken", sandbox) === "tok-ada",
+  "A Movie Night 403 for an unshared peer must not clear a still-valid session");
+assert($("#hhNightMsg").textContent.includes("not shared"),
+  "A stale-peer Movie Night 403 must show in the Movie Night message");
+assert(!$("#hhNightProfiles").querySelector("input[value='srv:bea']"),
+  "Refreshing Household members after a stale-peer 403 must drop the unshared checkbox");
+assert($("#hhGate").classList.contains("hidden"),
+  "A stale-peer Movie Night 403 must leave the signed-in Household page open");
+assert(fetchLog.some(x => x.path === "/api/tv/watchlist/session"),
+  "A Movie Night 403 must confirm the Jellyfin session before keeping the dashboard signed in");
+
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
 console.log("dashboard tests OK");

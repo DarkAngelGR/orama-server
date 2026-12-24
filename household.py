@@ -3,8 +3,9 @@
 Imported by app.py. Sharing a list never adds titles to Radarr or Sonarr.
 Jellyfin library lookups are read-only and fail per title, not per request.
 """
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeout
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import ready
 import watchlist
@@ -16,6 +17,7 @@ NIGHT_LOOKUP_BUDGET_S = 20
 PROFILE_ID_MAX = 161
 NAME_MAX = 128
 KINDS = ("all", "movie", "show")
+_DEFAULT_FIND_LIBRARY_TITLE = watchlist.find_library_title
 
 
 class HouseholdError(Exception):
@@ -328,6 +330,7 @@ def _night_union(state, profile, ids, kind):
     items = _group_rows(rows, my_keys)
     for item in items:
         item["match_count"] = item["saved_count"]
+        item["matched_profiles"] = list(item.get("saved_by") or [])
     items.sort(key=lambda x: (-x["match_count"], -x["added_at"], (x["title"] or "").lower(), x["kind"]))
     return items[:NIGHT_ITEM_CAP]
 
@@ -352,23 +355,89 @@ def _lookup_library(token, user_id, kind, ext_id, version):
     return found if isinstance(found, dict) else None
 
 
+def _item_ext_id(item):
+    return item["tvdb"] if item["kind"] == "show" else item["tmdb"]
+
+
+def _apply_library(state, item, jellyfin_id):
+    ready_status, ready_detail = _ready_for(state, item["kind"], _item_ext_id(item))
+    out = dict(item)
+    jid = str(jellyfin_id or "")[:80]
+    out["playable"] = bool(jid)
+    out["jellyfin_id"] = jid
+    out["ready_status"] = ready_status
+    out["ready_detail"] = ready_detail
+    out["matched_profiles"] = list(item.get("matched_profiles") or item.get("saved_by") or [])
+    return out
+
+
 def _enrich_item(state, token, profile, item, version):
-    ready_status, ready_detail = _ready_for(state, item["kind"], item["tvdb"] if item["kind"] == "show" else item["tmdb"])
-    found = _lookup_library(token, profile["user_id"], item["kind"],
-                            item["tvdb"] if item["kind"] == "show" else item["tmdb"], version)
+    found = _lookup_library(token, profile["user_id"], item["kind"], _item_ext_id(item), version)
     jellyfin_id = str(found.get("Id") or "")[:80] if found else ""
-    item = dict(item)
-    item["playable"] = bool(jellyfin_id)
-    item["jellyfin_id"] = jellyfin_id
-    item["ready_status"] = ready_status
-    item["ready_detail"] = ready_detail
-    return item
+    return _apply_library(state, item, jellyfin_id)
 
 
-def _enrich_items(state, token, profile, items, version):
-    if not items:
-        return []
-    deadline = time.time() + NIGHT_LOOKUP_BUDGET_S
+def _fallback_item(state, item):
+    return _apply_library(state, item, "")
+
+
+def _find_library_title_overridden():
+    return watchlist.find_library_title is not _DEFAULT_FIND_LIBRARY_TITLE
+
+
+def _scan_kind_index(token, user_id, kind, version, deadline, index, lock):
+    include = "Movie" if kind == "movie" else "Series"
+    key = "Tmdb" if kind == "movie" else "Tvdb"
+    try:
+        for row in watchlist._scan_library(token, user_id, include, version):
+            if time.time() >= deadline:
+                return
+            if not isinstance(row, dict):
+                continue
+            ext = watchlist._provider_id(row, key)
+            jid = str(row.get("Id") or "").strip()[:80]
+            if ext and jid:
+                with lock:
+                    if ext not in index:
+                        index[ext] = jid
+    except Exception:
+        return
+
+
+def _scan_kind_bounded(token, user_id, kind, version, deadline):
+    index = {}
+    lock = threading.Lock()
+    remaining = deadline - time.time()
+    if remaining <= 0:
+        return index
+    pool = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = pool.submit(_scan_kind_index, token, user_id, kind, version, deadline, index, lock)
+        wait([fut], timeout=remaining)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    with lock:
+        return dict(index)
+
+
+def _enrich_from_scans(state, token, profile, items, version, deadline):
+    needed = []
+    for kind in ("movie", "show"):
+        if any(item.get("kind") == kind for item in items):
+            needed.append(kind)
+    indexes = {}
+    for kind in needed:
+        indexes[kind] = _scan_kind_bounded(token, profile["user_id"], kind, version, deadline)
+    filled = []
+    for item in items:
+        kind = item.get("kind")
+        ext = str(_item_ext_id(item) or "")
+        jellyfin_id = (indexes.get(kind) or {}).get(ext) or ""
+        filled.append(_apply_library(state, item, jellyfin_id))
+    return filled
+
+
+def _enrich_from_lookups(state, token, profile, items, version, deadline):
     out = [None] * len(items)
 
     def work(index_item):
@@ -376,30 +445,32 @@ def _enrich_items(state, token, profile, items, version):
         return index, _enrich_item(state, token, profile, item, version)
 
     workers = min(NIGHT_LOOKUP_WORKERS, len(items))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
         futures = [pool.submit(work, (i, item)) for i, item in enumerate(items)]
-        for fut in futures:
-            remaining = deadline - time.time()
+        remaining = deadline - time.time()
+        done, _pending = wait(futures, timeout=max(0.0, remaining))
+        for fut in done:
             try:
-                if remaining <= 0:
-                    raise FuturesTimeout()
-                index, enriched = fut.result(timeout=max(0.05, remaining))
+                index, enriched = fut.result()
                 out[index] = enriched
             except Exception:
                 pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     filled = []
     for i, item in enumerate(items):
-        if out[i] is not None:
-            filled.append(out[i])
-            continue
-        ready_status, ready_detail = _ready_for(state, item["kind"], item["tvdb"] if item["kind"] == "show" else item["tmdb"])
-        fallback = dict(item)
-        fallback["playable"] = False
-        fallback["jellyfin_id"] = ""
-        fallback["ready_status"] = ready_status
-        fallback["ready_detail"] = ready_detail
-        filled.append(fallback)
+        filled.append(out[i] if out[i] is not None else _fallback_item(state, item))
     return filled
+
+
+def _enrich_items(state, token, profile, items, version):
+    if not items:
+        return []
+    deadline = time.time() + NIGHT_LOOKUP_BUDGET_S
+    if _find_library_title_overridden():
+        return _enrich_from_lookups(state, token, profile, items, version, deadline)
+    return _enrich_from_scans(state, token, profile, items, version, deadline)
 
 
 def movie_night(state, profile, token, query, version=None):

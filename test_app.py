@@ -5375,10 +5375,15 @@ def household_tests():
             assert inception_n["match_count"] == 2 and inception_n["playable"] is True, inception_n
             assert inception_n["jellyfin_id"] == "movie-inc", inception_n
             assert inception_n["ready_status"] == "ready" and "Greek" in inception_n["ready_detail"], inception_n
+            assert inception_n["matched_profiles"] == inception_n["saved_by"], inception_n
+            assert set(inception_n["matched_profiles"]) == {"Ada", "Bea"}, inception_n
             item_titles = [item["title"] for item in night["items"]]
             assert "Breaking Bad" in item_titles and "The Dark Knight" not in item_titles, night
             bb = next(item for item in night["items"] if item["title"] == "Breaking Bad")
             assert bb["playable"] is True and bb["jellyfin_id"] == "series-bb", bb
+            assert bb["matched_profiles"] == bb["saved_by"] == ["Ada"], bb
+            for row in night["items"] + night["matches"]:
+                assert row["matched_profiles"] == list(row["saved_by"]), row
 
             code, only_ada = call("/api/tv/household/movie-night?profiles=srv-home:user-ada&kind=all", token="tok-ada")
             assert code == 200 and only_ada["matches"] == [], only_ada
@@ -5408,6 +5413,75 @@ def household_tests():
             assert "Inception" in play_titles and "Missing Film" not in play_titles, playable
             assert all(item["playable"] is True for item in playable["items"] + playable["matches"]), playable
             assert arr_writes == [], arr_writes
+
+            scans = []
+            orig_scan = watchlist._scan_library
+
+            def counting_scan(token, user_id, include, version, parent=None):
+                scans.append(include)
+                yield from orig_scan(token, user_id, include, version, parent)
+
+            with patch.object(watchlist, "_scan_library", counting_scan):
+                code, scanned = call("/api/tv/household/movie-night?kind=all&playable=0", token="tok-ada")
+            assert code == 200, scanned
+            assert scans.count("Movie") == 1 and scans.count("Series") == 1, scans
+            assert scans.count("Movie") + scans.count("Series") == len(scans), scans
+            scanned_inc = next(item for item in scanned["items"] if item["title"] == "Inception")
+            assert scanned_inc["playable"] is True and scanned_inc["matched_profiles"] == scanned_inc["saved_by"], scanned_inc
+
+            night_items = [
+                {"kind": "movie", "tmdb": 27205, "tvdb": None, "title": "Inception",
+                 "saved_by": ["Ada", "Bea"], "matched_profiles": ["Ada", "Bea"]},
+                {"kind": "show", "tmdb": None, "tvdb": 81189, "title": "Breaking Bad",
+                 "saved_by": ["Ada"], "matched_profiles": ["Ada"]},
+            ]
+            orig_budget = household.NIGHT_LOOKUP_BUDGET_S
+            release_series = threading.Event()
+
+            def slow_series_scan(token, user_id, include, version, parent=None):
+                if include == "Series":
+                    release_series.wait(5)
+                yield from orig_scan(token, user_id, include, version, parent)
+
+            household.NIGHT_LOOKUP_BUDGET_S = 0.35
+            try:
+                with patch.object(watchlist, "_scan_library", slow_series_scan):
+                    t0 = time.time()
+                    timed = household._enrich_items(sy.state, "tok-ada", ada_profile, night_items, app.VERSION)
+                    elapsed = time.time() - t0
+            finally:
+                release_series.set()
+                household.NIGHT_LOOKUP_BUDGET_S = orig_budget
+            assert elapsed < 1.5, elapsed
+            timed_inc = next(item for item in timed if item["title"] == "Inception")
+            timed_bb = next(item for item in timed if item["title"] == "Breaking Bad")
+            assert timed_inc["playable"] is True and timed_inc["jellyfin_id"] == "movie-inc", timed_inc
+            assert timed_bb["playable"] is False and timed_bb["jellyfin_id"] == "", timed_bb
+            assert timed_inc["matched_profiles"] == ["Ada", "Bea"], timed_inc
+
+            orig_find = watchlist.find_library_title
+            release_show = threading.Event()
+
+            def slow_show_find(token, user_id, kind, ext_id, version="3.0.0-alpha.2"):
+                if kind == "show":
+                    release_show.wait(5)
+                return orig_find(token, user_id, kind, ext_id, version)
+
+            household.NIGHT_LOOKUP_BUDGET_S = 0.35
+            try:
+                watchlist.find_library_title = slow_show_find
+                t0 = time.time()
+                timed_lookup = household._enrich_items(sy.state, "tok-ada", ada_profile, night_items, app.VERSION)
+                elapsed = time.time() - t0
+            finally:
+                watchlist.find_library_title = orig_find
+                release_show.set()
+                household.NIGHT_LOOKUP_BUDGET_S = orig_budget
+            assert elapsed < 1.5, elapsed
+            lookup_inc = next(item for item in timed_lookup if item["title"] == "Inception")
+            lookup_bb = next(item for item in timed_lookup if item["title"] == "Breaking Bad")
+            assert lookup_inc["playable"] is True and lookup_inc["jellyfin_id"] == "movie-inc", lookup_inc
+            assert lookup_bb["playable"] is False and lookup_bb["jellyfin_id"] == "", lookup_bb
 
             ui = ui_source()
             assert 'id="page-household"' in ui and 'id="hhShareToggle"' in ui

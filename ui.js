@@ -432,13 +432,22 @@ let wlLookup = false;
 let wlGeneration = 0;
 async function wlApi(path, opts={}) {
   const generation = wlGeneration;
+  const keepForbidden = opts.keepForbidden === true;
+  const fetchOpts = Object.assign({}, opts);
+  delete fetchOpts.keepForbidden;
   const headers = {"Content-Type": "application/json"};
   if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/household") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar"))) headers["X-Emby-Token"] = wlToken;
   try {
-    const r = await fetch(path, {...opts, headers});
+    const r = await fetch(path, {...fetchOpts, headers});
     const data = await r.json().catch(() => ({error: "Unexpected server response (" + r.status + ")"}));
     if (generation !== wlGeneration) return null;
-    if (wlToken && (r.status === 401 || r.status === 403)) {
+    if (wlToken && r.status === 401) {
+      wlClearAuth();
+      $("#wlLoginMsg").textContent = data.error || "Please sign in again.";
+      return null;
+    }
+    if (wlToken && r.status === 403) {
+      if (keepForbidden) return {error: data.error || "Request failed (403)", status: 403};
       wlClearAuth();
       $("#wlLoginMsg").textContent = data.error || "Please sign in again.";
       return null;
@@ -1475,10 +1484,31 @@ async function runMovieNight() {
   $("#hhNightMsg").textContent = "Finding picks…";
   const path = "/api/tv/household/movie-night?profiles=" + encodeURIComponent(picked.join(","))
     + "&kind=" + encodeURIComponent(kind) + "&playable=" + playable;
-  const data = await wlApi(path);
+  const data = await wlApi(path, {keepForbidden: true});
   if (seq !== hhNightSeq || generation !== wlGeneration) return;
   if (!data) {
     $("#hhNightMsg").textContent = "";
+    return;
+  }
+  if (data.status === 403) {
+    const session = await wlApi("/api/tv/watchlist/session");
+    if (seq !== hhNightSeq) return;
+    if (!session) {
+      $("#hhNightMsg").textContent = "";
+      return;
+    }
+    if (session.error) {
+      $("#hhNightMsg").textContent = session.error;
+      return;
+    }
+    $("#hhNightMsg").textContent = data.error || "That profile is not available for Movie Night";
+    hhNightMatches = [];
+    hhNightItems = [];
+    renderNightRows($("#hhNightMatches"), [], "No overlapping picks.");
+    renderNightRows($("#hhNightList"), [], "No picks for the selected members.");
+    await loadHousehold();
+    if (seq !== hhNightSeq || !hhSignedIn()) return;
+    $("#hhNightMsg").textContent = data.error || "That profile is not available for Movie Night";
     return;
   }
   if (data.error) {
