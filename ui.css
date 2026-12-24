@@ -134,6 +134,26 @@ button:disabled { opacity: 0.5; cursor: default; transform: none; }
   padding: 14px 2px; border-top: 1px solid var(--line);
   overflow-wrap: anywhere;
 }
+.wl-item { border-top: 1px solid var(--line); }
+.wl-item .wl-row { border-top: 0; }
+.wl-row { grid-template-columns: minmax(0, 1.5fr) minmax(0, 0.45fr) minmax(0, 0.45fr) minmax(11.5rem, auto); }
+.wl-actions {
+  display: flex; flex-wrap: wrap; gap: 8px 12px;
+  justify-content: flex-end; align-items: center;
+}
+.wl-actions [role="status"] { flex: 1 0 100%; text-align: right; }
+.wl-greek {
+  padding: 0 2px 16px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.wl-greek-picks {
+  display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center;
+}
+.wl-greek-picks label { flex: none; }
+.wl-greek-picks select { width: auto; min-width: 8rem; max-width: 100%; flex: 1 1 10rem; }
+.wl-greek-versions { display: flex; flex-direction: column; gap: 6px; }
+.wl-greek-ver { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#wlImportMsg { margin: 10px 0 0; }
 .rowitem.head { color: var(--dim); font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; font-weight: 700; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 8px; }
 
@@ -172,6 +192,9 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .grid { grid-template-columns: 1fr; }
   .rowitem { grid-template-columns: minmax(0, 1fr) auto; }
   .rowitem .hide-sm { display: none; }
+  .wl-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .wl-actions { justify-content: flex-start; }
+  .wl-actions [role="status"] { text-align: left; }
 }
 @media (max-width: 759px) {
   html { scroll-padding-bottom: 96px; }
@@ -192,6 +215,9 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   h1 { font-size: 32px; }
   form .row { grid-template-columns: 1fr; }
   .stat .n { font-size: 34px; }
+  .wl-row { grid-template-columns: minmax(0, 1fr); }
+  .wl-greek-picks { flex-direction: column; align-items: stretch; }
+  .wl-greek-picks select { width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }

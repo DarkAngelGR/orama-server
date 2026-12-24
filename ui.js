@@ -446,13 +446,41 @@ async function wlApi(path, opts={}) {
     return generation === wlGeneration ? {error: "Could not reach Orama Server. Try again."} : null;
   }
 }
+let wlImportBusy = false;
+let wlImportHold = null;
+let wlGreekSeq = 0;
+let wlGreekOpen = null;
+
+function wlProfileId() {
+  return wlProfile && wlProfile.id ? String(wlProfile.id) : "";
+}
+function wlGreekAlive(seq, generation, profileId) {
+  return seq === wlGreekSeq && generation === wlGeneration && !!wlToken && wlProfileId() === profileId;
+}
+function wlClearGreek() {
+  wlGreekSeq++;
+  wlGreekOpen = null;
+  document.querySelectorAll("[data-wl-greek-panel]").forEach(panel => {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+  });
+  document.querySelectorAll("[data-wl-subs]").forEach(btn => btn.setAttribute("aria-expanded", "false"));
+}
+function wlClearImportHold() {
+  wlImportHold = null;
+  wlImportBusy = false;
+  const cont = $("#wlImportContinue");
+  if (cont) cont.classList.add("hidden");
+}
 function wlClearAuth() {
   wlGeneration++;
   wlToken = "";
   wlProfile = null;
+  wlClearImportHold();
+  wlClearGreek();
   $("#wlLogin").reset();
   for (const id of ["wlQuery", "wlManualId", "wlManualTitle", "wlRestore"]) $("#"+id).value = "";
-  for (const id of ["wlSearchBox", "wlLoginMsg", "wlFindMsg", "wlIoMsg", "wlWho", "wlImportMsg", "wlGreekBox"]) $("#"+id).textContent = "";
+  for (const id of ["wlSearchBox", "wlLoginMsg", "wlFindMsg", "wlIoMsg", "wlWho", "wlImportMsg"]) $("#"+id).textContent = "";
   const importCard = $("#wlImportCard");
   if (importCard) importCard.classList.add("hidden");
   renderWatchlistAuth();
@@ -492,78 +520,240 @@ function renderWatchlistAuth() {
   }
 }
 function greekLabel(code) {
-  return {full: "Greek dialogue", forced: "Forced Greek only", none: "No Greek subtitles", unknown: "Greek unknown"}[code] || "Greek unknown";
+  return {
+    full: "Greek subtitles",
+    forced: "Forced Greek only",
+    none: "No Greek subtitles",
+    unknown: "Greek status unknown",
+  }[code] || "Greek status unknown";
 }
-async function wlShowImport() {
+function greekChip(code) {
+  if (code === "full") return "ok";
+  if (code === "forced") return "warn";
+  return "";
+}
+function wlImportSummary(res, totals) {
+  const added = totals ? totals.added : (res.added || 0);
+  const skipped = totals ? totals.skipped : (res.skipped || 0);
+  const unmatched = totals ? totals.unmatched : (res.unmatched || 0);
+  const errors = totals ? totals.errors : (res.errors || 0);
+  let text = `Imported ${added}, skipped ${skipped}, unmatched ${unmatched}, errors ${errors}`;
+  if (res.truncated) text += ". More titles remain. Continue to import the next batch.";
+  else text += ".";
+  return text;
+}
+function wlPaintImport() {
   const card = $("#wlImportCard");
-  if (!wlToken || !wlProfile || !wlProfile.admin) {
+  const btn = $("#wlImport");
+  const cont = $("#wlImportContinue");
+  const msg = $("#wlImportMsg");
+  if (!card || !btn || !cont || !msg) return;
+  if (!wlToken || !wlProfile) {
     card.classList.add("hidden");
     return;
   }
-  const st = await wlApi("/api/tv/watchlist/import");
-  if (!st) return;
   card.classList.remove("hidden");
-  $("#wlImport").disabled = !st.available;
-  $("#wlImportMsg").textContent = st.available
-    ? "Ready. Import saves titles into this list only."
-    : (st.reason || st.error || "Import is unavailable.");
+  const hold = wlImportHold && wlImportHold.profileId === wlProfileId() ? wlImportHold : null;
+  const available = hold ? hold.available : false;
+  btn.disabled = wlImportBusy || !available;
+  const canContinue = !!(hold && hold.truncated && typeof hold.nextOffset === "number" && available && !wlImportBusy);
+  cont.classList.toggle("hidden", !(hold && hold.truncated && typeof hold.nextOffset === "number"));
+  cont.disabled = !canContinue;
+  if (wlImportBusy) {
+    msg.textContent = "Importing…";
+    return;
+  }
+  if (hold && hold.totals && hold.text) {
+    msg.textContent = hold.available ? hold.text : (hold.text + " " + (hold.reason || "Import is unavailable."));
+    return;
+  }
+  if (hold && !hold.available) {
+    msg.textContent = hold.reason || hold.text || "Import is unavailable.";
+    return;
+  }
+  if (hold && hold.text) {
+    msg.textContent = hold.text;
+    return;
+  }
+  msg.textContent = "";
+}
+async function wlShowImport() {
+  const card = $("#wlImportCard");
+  if (!wlToken || !wlProfile) {
+    card.classList.add("hidden");
+    return;
+  }
+  const generation = wlGeneration;
+  const profileId = wlProfileId();
+  const st = await wlApi("/api/tv/watchlist/import");
+  if (!st || generation !== wlGeneration || wlProfileId() !== profileId) return;
+  const available = !!st.available;
+  const reason = st.available
+    ? ""
+    : (st.reason || st.error || (st.admin === false
+      ? "Only a Jellyfin administrator can import a Plex watchlist"
+      : (st.plex_sync_configured
+        ? "Turn off Plex watchlist sync before importing. Import is blocked while Plex sync is configured."
+        : "Import is unavailable.")));
+  if (wlImportHold && wlImportHold.profileId === profileId) {
+    wlImportHold.available = available;
+    wlImportHold.reason = reason;
+  } else {
+    wlImportHold = {
+      profileId,
+      available,
+      reason,
+      text: available ? "Ready. Import saves titles into this list only." : reason,
+      truncated: false,
+      nextOffset: null,
+      totals: null,
+    };
+  }
+  if (!wlImportBusy) wlPaintImport();
+  else {
+    card.classList.remove("hidden");
+  }
+}
+function wlGreekPanel(kind, id) {
+  return document.querySelector(`[data-wl-greek-panel="${kind}:${id}"]`);
+}
+function wlGreekVersions(res) {
+  const versions = Array.isArray(res.versions) ? res.versions : [];
+  if (!versions.length) {
+    const code = res.greek || "unknown";
+    return `<div class="wl-greek-ver"><span class="chip ${greekChip(code)}">${esc(greekLabel(code))}</span></div>`;
+  }
+  return `<div class="wl-greek-versions">${versions.map(v => {
+    const code = v.greek || "unknown";
+    return `<div class="wl-greek-ver"><span class="muted">${esc(v.label || ("Version " + (v.index || "")))}</span>
+      <span class="chip ${greekChip(code)}">${esc(greekLabel(code))}</span></div>`;
+  }).join("")}</div>`;
+}
+function wlGreekSet(panel, html) {
+  if (!panel || !panel.isConnected) return false;
+  panel.innerHTML = html;
+  return true;
+}
+function wlGreekEpisodeControls(tvdb, episodes, season, episode) {
+  const seasons = [...new Set(episodes.map(ep => Number(ep.season)))].sort((a, b) => a - b);
+  const currentSeason = seasons.includes(Number(season)) ? Number(season) : seasons[0];
+  const seasonEps = episodes.filter(ep => Number(ep.season) === currentSeason);
+  const currentEpisode = seasonEps.some(ep => Number(ep.episode) === Number(episode))
+    ? Number(episode)
+    : (seasonEps[0] ? Number(seasonEps[0].episode) : "");
+  const sid = "wlSeason-" + tvdb;
+  const eid = "wlEpisode-" + tvdb;
+  return `<div class="wl-greek-picks">
+      <label for="${sid}">Season</label>
+      <select id="${sid}" data-wl-season="${esc(tvdb)}">${seasons.map(s =>
+        `<option value="${esc(s)}" ${s === currentSeason ? "selected" : ""}>${s === 0 ? "Specials" : "Season " + esc(s)}</option>`).join("")}</select>
+      <label for="${eid}">Episode</label>
+      <select id="${eid}" data-wl-episode="${esc(tvdb)}">${seasonEps.map(ep =>
+        `<option value="${esc(ep.episode)}" ${Number(ep.episode) === currentEpisode ? "selected" : ""}>E${esc(ep.episode)}${ep.title ? " · " + esc(ep.title) : ""}</option>`).join("")}</select>
+    </div>`;
+}
+function wlBindEpisodePicks(panel, tvdb, episodes) {
+  const seasonSel = panel.querySelector("[data-wl-season]");
+  const episodeSel = panel.querySelector("[data-wl-episode]");
+  if (!seasonSel || !episodeSel) return;
+  seasonSel.onchange = () => {
+    const season = Number(seasonSel.value);
+    const first = episodes.find(ep => Number(ep.season) === season);
+    wlGreekShow(tvdb, episodes, season, first ? first.episode : 1, true);
+  };
+  episodeSel.onchange = () => {
+    wlGreekEpisode(tvdb, seasonSel.value, episodeSel.value, episodes);
+  };
 }
 async function wlGreek(kind, id) {
-  const box = $("#wlGreekBox");
-  box.textContent = "Checking Greek subtitles…";
+  const panel = wlGreekPanel(kind, id);
+  if (!panel) return;
+  const seq = ++wlGreekSeq;
+  const generation = wlGeneration;
+  const profileId = wlProfileId();
+  wlGreekOpen = {kind, id: String(id), profileId};
+  document.querySelectorAll("[data-wl-greek-panel]").forEach(other => {
+    if (other !== panel) {
+      other.classList.add("hidden");
+      other.innerHTML = "";
+    }
+  });
+  document.querySelectorAll("[data-wl-subs]").forEach(btn => {
+    btn.setAttribute("aria-expanded", btn.dataset.wlSubs === kind + ":" + id ? "true" : "false");
+  });
+  panel.classList.remove("hidden");
+  panel.setAttribute("aria-busy", "true");
+  wlGreekSet(panel, `<div class="small muted">Checking Greek subtitles…</div>`);
   const q = kind === "movie"
     ? "/api/tv/watchlist/subtitles?kind=movie&tmdb=" + encodeURIComponent(id)
     : "/api/tv/watchlist/subtitles?kind=show&tvdb=" + encodeURIComponent(id);
   const res = await wlApi(q);
+  if (!wlGreekAlive(seq, generation, profileId) || !panel.isConnected) return;
+  panel.setAttribute("aria-busy", "false");
   if (!res) return;
-  if (res.error) { box.textContent = res.error; return; }
+  if (res.error) { wlGreekSet(panel, `<div class="err">${esc(res.error)}</div>`); return; }
   if (kind === "show") {
     const eps = res.episodes || [];
-    if (!res.found) { box.textContent = "This show is not in the Jellyfin library."; return; }
-    if (!eps.length) { box.textContent = "No episodes found for this show."; return; }
-    box.innerHTML = `<div class="small">Choose an episode for Greek subtitle availability.</div>` +
-      eps.map(ep => `<button class="link" type="button" data-wl-ep="${esc(ep.season)}:${esc(ep.episode)}">S${esc(ep.season)}E${esc(ep.episode)} ${esc(ep.title || "")}</button>`).join(" ");
-    box.querySelectorAll("[data-wl-ep]").forEach(b => {
-      b.onclick = () => wlGreekEpisode(id, b.dataset.wlEp);
-    });
+    if (!res.found) { wlGreekSet(panel, `<div class="small">This show is not in the Jellyfin library.</div>`); return; }
+    if (!eps.length) { wlGreekSet(panel, `<div class="small">No episodes found for this show.</div>`); return; }
+    const first = eps[0];
+    wlGreekShow(id, eps, first.season, first.episode, true);
     return;
   }
-  if (!res.found) { box.textContent = "This movie is not in the Jellyfin library."; return; }
-  const versions = res.versions || [];
-  box.textContent = versions.length
-    ? versions.map(v => (v.label || "Version") + ": " + greekLabel(v.greek)).join(" · ")
-    : greekLabel(res.greek);
+  if (!res.found) { wlGreekSet(panel, `<div class="small">This movie is not in the Jellyfin library.</div>`); return; }
+  wlGreekSet(panel, wlGreekVersions(res));
 }
-async function wlGreekEpisode(tvdb, spec) {
-  const [season, episode] = String(spec).split(":");
-  const box = $("#wlGreekBox");
-  box.textContent = "Checking Greek subtitles…";
+async function wlGreekShow(tvdb, episodes, season, episode, fetchNow) {
+  const panel = wlGreekPanel("show", tvdb);
+  if (!panel || !panel.isConnected) { wlClearGreek(); return; }
+  const controls = wlGreekEpisodeControls(tvdb, episodes, season, episode);
+  wlGreekSet(panel, controls + `<div class="wl-greek-result small muted" role="status">Choose a season and episode.</div>`);
+  wlBindEpisodePicks(panel, tvdb, episodes);
+  if (fetchNow) await wlGreekEpisode(tvdb, season, episode, episodes);
+}
+async function wlGreekEpisode(tvdb, season, episode, episodes) {
+  const panel = wlGreekPanel("show", tvdb);
+  if (!panel || !panel.isConnected) { wlClearGreek(); return; }
+  const seq = ++wlGreekSeq;
+  const generation = wlGeneration;
+  const profileId = wlProfileId();
+  const result = panel.querySelector(".wl-greek-result") || panel;
+  panel.setAttribute("aria-busy", "true");
+  result.innerHTML = `<span class="muted">Checking Greek subtitles…</span>`;
   const res = await wlApi("/api/tv/watchlist/subtitles?kind=episode&tvdb=" + encodeURIComponent(tvdb)
     + "&season=" + encodeURIComponent(season) + "&episode=" + encodeURIComponent(episode));
+  if (!wlGreekAlive(seq, generation, profileId) || !panel.isConnected) return;
+  panel.setAttribute("aria-busy", "false");
   if (!res) return;
-  if (res.error) { box.textContent = res.error; return; }
-  if (!res.found) { box.textContent = "That episode is not in the Jellyfin library."; return; }
-  const versions = res.versions || [];
-  box.textContent = "S" + season + "E" + episode + " · " + (versions.length
-    ? versions.map(v => (v.label || "Version") + ": " + greekLabel(v.greek)).join(" · ")
-    : greekLabel(res.greek));
+  const live = panel.querySelector(".wl-greek-result") || panel;
+  if (res.error) { live.innerHTML = `<span class="err">${esc(res.error)}</span>`; return; }
+  if (!res.found) { live.innerHTML = `<span>That episode is not in the Jellyfin library.</span>`; return; }
+  const title = res.title ? esc(res.title) + " · " : "";
+  live.innerHTML = `<div class="small">${title}S${esc(season)}E${esc(episode)}</div>` + wlGreekVersions(res);
+  if (episodes) wlBindEpisodePicks(panel, tvdb, episodes);
 }
 function renderWatchlistItems(items) {
+  wlClearGreek();
   const rows = items || [];
   $("#wlList").innerHTML = rows.length
-    ? `<div class="rowitem head"><span>Title</span><span class="hide-sm">Kind</span><span>Id</span><span></span></div>` +
+    ? `<div class="rowitem head wl-row"><span>Title</span><span class="hide-sm">Kind</span><span class="hide-sm">Id</span><span></span></div>` +
       rows.map(x => {
         const id = x.kind === "movie" ? x.tmdb : x.tvdb;
+        const key = x.kind + ":" + id;
+        const title = x.title || ((x.kind === "movie" ? "TMDB " : "TVDB ") + id);
         const req = wlProfile && wlProfile.can_request
-          ? `<button class="link" type="button" data-wl-req="${esc(x.kind)}:${esc(id)}">Request</button> `
+          ? `<button class="link" type="button" data-wl-req="${esc(key)}">Request</button>`
           : "";
-        return `<div class="rowitem"><div><strong>${esc(x.title || ((x.kind === "movie" ? "TMDB " : "TVDB ") + id))}</strong>
+        return `<div class="wl-item" data-wl-item="${esc(key)}">
+          <div class="rowitem wl-row"><div><strong>${esc(title)}</strong>
           <div class="small muted">${x.year ? esc(x.year) : ""}</div></div>
           <div class="hide-sm muted">${x.kind === "show" ? "Show" : "Movie"}</div>
-          <div class="muted">${esc(id)}</div>
-          <div>${req}<button class="link" type="button" data-wl-subs="${esc(x.kind)}:${esc(id)}">Greek</button>
-            <button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button>
-            <div class="small muted" role="status"></div></div></div>`;
+          <div class="hide-sm muted">${esc(id)}</div>
+          <div class="wl-actions">${req}<button class="link" type="button" data-wl-subs="${esc(key)}" aria-expanded="false" aria-controls="wl-greek-${esc(x.kind)}-${esc(id)}">Greek</button>
+            <button class="link" type="button" data-wl-del="${esc(key)}">Remove</button>
+            <div class="small muted" role="status"></div></div></div>
+          <div class="wl-greek hidden" id="wl-greek-${esc(x.kind)}-${esc(id)}" data-wl-greek-panel="${esc(key)}" role="region" aria-live="polite" aria-label="Greek subtitles for ${esc(title)}"></div>
+        </div>`;
       }).join("")
     : `<span class="muted small">Nothing saved yet.</span>`;
   $("#wlList").querySelectorAll("[data-wl-del],[data-wl-req]").forEach(b => {
@@ -650,19 +840,61 @@ $("#wlLogin").onsubmit = async e => {
   loadWatchlist();
 };
 $("#wlLogout").onclick = wlClearAuth;
-$("#wlImport").onclick = async () => {
-  const btn = $("#wlImport");
-  const msg = $("#wlImportMsg");
-  if (btn.disabled) return;
-  btn.disabled = true;
-  msg.textContent = "Importing…";
-  const res = await wlApi("/api/tv/watchlist/import", {method: "POST", body: "{}"});
-  btn.disabled = false;
-  if (!res) return;
-  if (res.error) { msg.textContent = res.error; return; }
-  msg.textContent = `Imported ${res.added || 0}, skipped ${res.skipped || 0}, unmatched ${res.unmatched || 0}, errors ${res.errors || 0}`
-    + (res.truncated ? ". Import again to continue." : ".");
-  loadWatchlist();
+async function wlRunImport(offset) {
+  if (wlImportBusy || !wlToken || !wlProfile) return;
+  const start = !(typeof offset === "number" && offset > 0);
+  const next = start ? 0 : offset;
+  wlImportBusy = true;
+  wlPaintImport();
+  const generation = wlGeneration;
+  const profileId = wlProfileId();
+  const res = await wlApi("/api/tv/watchlist/import", {method: "POST", body: JSON.stringify({offset: next})});
+  if (generation !== wlGeneration || wlProfileId() !== profileId) {
+    wlImportBusy = false;
+    return;
+  }
+  if (!res) {
+    wlImportBusy = false;
+    wlPaintImport();
+    return;
+  }
+  if (res.error) {
+    wlImportBusy = false;
+    wlPaintImport();
+    $("#wlImportMsg").textContent = res.error;
+    return;
+  }
+  const prev = (!start && wlImportHold && wlImportHold.profileId === profileId && wlImportHold.totals)
+    ? wlImportHold.totals
+    : {added: 0, skipped: 0, unmatched: 0, errors: 0};
+  const totals = {
+    added: prev.added + (res.added || 0),
+    skipped: prev.skipped + (res.skipped || 0),
+    unmatched: prev.unmatched + (res.unmatched || 0),
+    errors: prev.errors + (res.errors || 0),
+  };
+  const truncated = !!res.truncated && typeof res.next_offset === "number";
+  wlImportHold = {
+    profileId,
+    available: true,
+    reason: "",
+    text: wlImportSummary({truncated}, totals),
+    truncated,
+    nextOffset: truncated ? res.next_offset : null,
+    totals,
+  };
+  await loadWatchlist();
+  if (generation !== wlGeneration || wlProfileId() !== profileId) {
+    wlImportBusy = false;
+    return;
+  }
+  wlImportBusy = false;
+  wlPaintImport();
+}
+$("#wlImport").onclick = () => { wlRunImport(0); };
+$("#wlImportContinue").onclick = () => {
+  if (!wlImportHold || typeof wlImportHold.nextOffset !== "number") return;
+  wlRunImport(wlImportHold.nextOffset);
 };
 $("#wlSearch").onclick = async () => {
   const kind = $("#wlKind").value, q = $("#wlQuery").value.trim();
