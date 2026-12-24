@@ -3668,5 +3668,290 @@ def person_review_tests():
 
 person_review_tests()
 
+# --- native Jellyfin watchlist (offline fake Jellyfin, no live services)
+def native_watchlist_tests():
+    import logging
+    import sqlite3
+    from http.server import BaseHTTPRequestHandler
+
+    OPEN_POLICY = {"IsDisabled": False, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": []}
+    jf_users = {
+        "ada": {"password": "pw-ada-secret", "token": "tok-ada-secret",
+                "user": {"Id": "user-ada", "ServerId": "srv-home", "Name": "Ada", "Policy": dict(OPEN_POLICY)}},
+        "bea": {"password": "pw-bea-secret", "token": "tok-bea-secret",
+                "user": {"Id": "user-bea", "ServerId": "srv-home", "Name": "Bea", "Policy": dict(OPEN_POLICY)}},
+        "kid": {"password": "pw-kid-secret", "token": "tok-kid-secret",
+                "user": {"Id": "user-kid", "ServerId": "srv-home", "Name": "Kid",
+                         "Policy": {**OPEN_POLICY, "MaxParentalRating": 7}}},
+        "nopol": {"password": "pw-nopol-secret", "token": "tok-nopol-secret",
+                  "user": {"Id": "user-nopol", "ServerId": "srv-home", "Name": "NoPolicy"}},
+        "dis": {"password": "pw-dis-secret", "token": "tok-dis-secret",
+                "user": {"Id": "user-dis", "ServerId": "srv-home", "Name": "Disabled",
+                         "Policy": {**OPEN_POLICY, "IsDisabled": True}}},
+        "lim": {"password": "pw-lim-secret", "token": "tok-lim-secret",
+                "user": {"Id": "user-lim", "ServerId": "srv-home", "Name": "Limited",
+                         "Policy": {**OPEN_POLICY, "EnableAllFolders": False}}},
+    }
+    token_user = {v["token"]: v["user"] for v in jf_users.values()}
+    jf_hits = []
+
+    class Jellyfin(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _read(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+
+        def _send(self, code, obj=None, redirect=None):
+            if redirect:
+                self.send_response(code)
+                self.send_header("Location", redirect)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            raw = json.dumps(obj or {}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            jf_hits.append(("POST", self.path))
+            if self.path.rstrip("/") != "/Users/AuthenticateByName":
+                return self._send(404, {"error": "no"})
+            body = self._read()
+            name = str(body.get("Username") or "")
+            pw = str(body.get("Pw") or body.get("Password") or "")
+            rec = jf_users.get(name)
+            if not rec or rec["password"] != pw:
+                return self._send(401, {"error": "bad"})
+            return self._send(200, {"AccessToken": rec["token"], "ServerId": rec["user"]["ServerId"], "User": rec["user"]})
+
+        def do_GET(self):
+            jf_hits.append(("GET", self.path))
+            if self.path.startswith("/redirect-me"):
+                return self._send(302, redirect="http://127.0.0.1/Users/Me")
+            if self.path.rstrip("/") != "/Users/Me":
+                return self._send(404, {"error": "no"})
+            tok = (self.headers.get("X-Emby-Token") or "").strip()
+            user = token_user.get(tok)
+            if not user:
+                return self._send(401, {"error": "bad token"})
+            return self._send(200, user)
+
+    class RedirectJF(Jellyfin):
+        def do_GET(self):
+            jf_hits.append(("GET", self.path))
+            return self._send(302, redirect="http://127.0.0.1:%d/Users/Me" % jf_srv.server_port)
+
+    jf_srv = ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin)
+    threading.Thread(target=jf_srv.serve_forever, daemon=True).start()
+    redir_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectJF)
+    threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+
+    prev_jf = os.environ.get("JELLYFIN_URL")
+    os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf_srv.server_port}"
+    wl_pw = "wl-ui-secret"
+    wl_srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, wl_pw))
+    threading.Thread(target=wl_srv.serve_forever, daemon=True).start()
+    wl_base = f"http://127.0.0.1:{wl_srv.server_port}"
+    basic = {"Authorization": "Basic " + b64.b64encode(("tv:" + wl_pw).encode()).decode(),
+             "Content-Type": "application/json"}
+
+    def wl(path, body=None, token=None, headers=None, server=None, password=True):
+        hdrs = dict(headers or {})
+        if password and "Authorization" not in hdrs:
+            hdrs.update(basic)
+        if token:
+            hdrs["X-Emby-Token"] = token
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request((server or wl_base) + path,
+                                     method="POST" if body is not None else "GET",
+                                     data=data, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req) as r:
+                raw = r.read()
+                return r.status, json.loads(raw or b"{}"), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                parsed = json.loads(raw or b"{}")
+            except Exception:
+                parsed = {"error": raw.decode() if raw else ""}
+            return e.code, parsed, dict(e.headers)
+
+    logs = []
+    class Catch(logging.Handler):
+        def emit(self, record):
+            logs.append(record.getMessage())
+    catch = Catch()
+    logging.getLogger("orama-server").addHandler(catch)
+    logging.getLogger().addHandler(catch)
+
+    try:
+        # UI_PASSWORD is required; the open test server has none.
+        code, body, _ = wl("/api/tv/watchlist/status", server=base, password=False)
+        assert code == 200 and body["password_set"] is False and body["enabled"] is False, body
+        code, body, _ = wl("/api/tv/watchlist", token="tok-ada-secret", server=base, password=False)
+        assert code == 403, (code, body)
+
+        code, body, _ = wl("/api/tv/watchlist/status")
+        assert code == 200 and body["enabled"] is True and body["jellyfin_configured"] is True, body
+
+        # Existing TV API stays compatible.
+        code, info, _ = wl("/api/tv")
+        assert code == 200 and info["product"] == "watchlist-sync", info
+
+        # Invalid Jellyfin session: 401 JSON, no browser Basic prompt.
+        code, body, hdrs = wl("/api/tv/watchlist", token="tok-bad")
+        assert code == 401 and "WWW-Authenticate" not in hdrs, (code, hdrs)
+        code, body, hdrs = wl("/api/tv/watchlist")
+        assert code == 401 and "WWW-Authenticate" not in hdrs, (code, hdrs)
+
+        # Login, list, save, dedup. Password/token never logged or stored.
+        calls.clear()
+        code, login, _ = wl("/api/tv/watchlist/login", {"username": "ada", "password": "pw-ada-secret"})
+        assert code == 200 and login["token"] == "tok-ada-secret", login
+        assert login["profile"]["id"] == "srv-home:user-ada", login
+        assert login["profile"]["name"] == "Ada"
+        joined = "\n".join(logs)
+        for secret in ("pw-ada-secret", "tok-ada-secret", "wl-ui-secret"):
+            assert secret not in joined, secret
+        stored = json.dumps({k: s.state.get(k) for k in ("settings", "plex_account")})
+        assert "pw-ada-secret" not in stored and "tok-ada-secret" not in stored
+
+        token = login["token"]
+        code, listed, _ = wl("/api/tv/watchlist", token=token)
+        assert code == 200 and listed["items"] == [], listed
+
+        before = list(calls)
+        code, saved, _ = wl("/api/tv/watchlist", {"kind": "movie", "tmdb": 27205, "title": "Inception", "year": 2010}, token=token)
+        assert code == 200 and saved["item"]["created"] is True, saved
+        code, saved2, _ = wl("/api/tv/watchlist", {"kind": "movie", "tmdb": 27205, "title": "Inception"}, token=token)
+        assert code == 200 and saved2["item"]["created"] is False, saved2
+        code, saved3, _ = wl("/api/tv/watchlist", {"kind": "show", "tvdb": 81189, "title": "Breaking Bad"}, token=token)
+        assert code == 200 and saved3["item"]["tvdb"] == 81189, saved3
+        code, listed, _ = wl("/api/tv/watchlist", token=token)
+        assert {(x["kind"], x.get("tmdb") or x.get("tvdb")) for x in listed["items"]} == {("movie", 27205), ("show", 81189)}
+        assert calls == before, "save must not touch Arr or Plex"
+
+        # Validation
+        for bad in ({"kind": "book", "tmdb": 1}, {"kind": "movie"}, {"kind": "show", "tvdb": -1},
+                    {"kind": "movie", "tmdb": 1, "year": 12}):
+            code, body, _ = wl("/api/tv/watchlist", bad, token=token)
+            assert code == 400, (bad, code, body)
+
+        # Profile isolation and verified id, not the display name.
+        code, login_b, _ = wl("/api/tv/watchlist/login", {"username": "bea", "password": "pw-bea-secret"})
+        assert code == 200
+        code, listed_b, _ = wl("/api/tv/watchlist", token=login_b["token"])
+        assert listed_b["items"] == [], listed_b
+        jf_users["ada"]["user"]["Name"] = "Ada Lovelace"
+        token_user["tok-ada-secret"]["Name"] = "Ada Lovelace"
+        code, listed, _ = wl("/api/tv/watchlist", token=token)
+        assert listed["profile"]["id"] == "srv-home:user-ada"
+        assert len(listed["items"]) == 2, listed
+
+        # Restricted / missing-policy / disabled fail closed for list, catalog save, restore, request.
+        for user, pw, tok in (("kid", "pw-kid-secret", "tok-kid-secret"),
+                              ("nopol", "pw-nopol-secret", "tok-nopol-secret"),
+                              ("dis", "pw-dis-secret", "tok-dis-secret"),
+                              ("lim", "pw-lim-secret", "tok-lim-secret")):
+            code, body, _ = wl("/api/tv/watchlist/login", {"username": user, "password": pw})
+            assert code == 403, (user, code, body)
+            assert "token" not in body
+            for path, payload in (("/api/tv/watchlist", None),
+                                  ("/api/tv/watchlist/export", None),
+                                  ("/api/tv/watchlist", {"kind": "movie", "tmdb": 1, "title": "X"}),
+                                  ("/api/tv/watchlist/restore", {"items": [{"kind": "movie", "tmdb": 1}]}),
+                                  ("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 27205})):
+                code, body, hdrs = wl(path, payload, token=tok)
+                assert code == 403, (user, path, code, body)
+                assert "WWW-Authenticate" not in hdrs
+
+        # Remove has no Arr/Plex side effects.
+        calls.clear()
+        code, removed, _ = wl("/api/tv/watchlist/remove", {"kind": "show", "tvdb": 81189}, token=token)
+        assert code == 200 and removed["removed"] is True, removed
+        assert calls == [], calls
+
+        # Explicit request uses tv_request and respects dry run.
+        s.settings.update({"dry_run": True})
+        calls.clear()
+        code, reqd, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 27205}, token=token)
+        assert code == 200 and reqd["status"] == "dry-run", reqd
+        assert not [c for c in calls if c[0] == "POST" and str(c[1]).endswith("/movie")]
+        s.settings.update({"dry_run": False})
+
+        # Export / additive restore in one shot; existing rows stay.
+        code, exported, _ = wl("/api/tv/watchlist/export", token=token)
+        assert code == 200 and exported["kind"] == "orama-watchlist" and exported["profile"] == "srv-home:user-ada"
+        code, restored, _ = wl("/api/tv/watchlist/restore", {
+            "items": exported["items"] + [
+                {"kind": "movie", "tmdb": 438631, "title": "Dune"},
+                {"kind": "movie", "tmdb": "nope"},
+                {"kind": "show", "tvdb": 81189, "title": "Breaking Bad"},
+            ]
+        }, token=token)
+        assert code == 200 and restored["added"] == 2 and restored["invalid"] == 1, restored
+        ids = {(x["kind"], x.get("tmdb") or x.get("tvdb")) for x in restored["items"]}
+        assert ("movie", 27205) in ids and ("movie", 438631) in ids and ("show", 81189) in ids
+        code, again, _ = wl("/api/tv/watchlist/restore", {"items": [{"kind": "movie", "tmdb": 27205}]}, token=token)
+        assert again["added"] == 0 and again["skipped"] == 1, again
+        code, too_many, _ = wl("/api/tv/watchlist/restore",
+                               {"items": [{"kind": "movie", "tmdb": i} for i in range(1, 502)]}, token=token)
+        assert code == 400, too_many
+
+        # Redirects from Jellyfin are refused.
+        os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{redir_srv.server_port}"
+        code, body, _ = wl("/api/tv/watchlist", token=token)
+        assert code == 502, (code, body)
+        os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf_srv.server_port}"
+
+        # Old database without the new table still opens, and a restart keeps rows.
+        old = tempfile.mkdtemp()
+        db = sqlite3.connect(os.path.join(old, "watchlist-sync.db"))
+        db.execute("CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT)")
+        db.execute("INSERT INTO kv VALUES ('client_id', 'old-client')")
+        db.commit()
+        db.close()
+        old_sync = app.Syncer(old)
+        old_srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(old_sync, wl_pw))
+        threading.Thread(target=old_srv.serve_forever, daemon=True).start()
+        old_base = f"http://127.0.0.1:{old_srv.server_port}"
+        code, saved, _ = wl("/api/tv/watchlist", {"kind": "movie", "tmdb": 155, "title": "The Dark Knight"},
+                            token=token, server=old_base)
+        assert code == 200, saved
+        old_srv.shutdown()
+        restarted = app.Syncer(old)
+        rst_srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(restarted, wl_pw))
+        threading.Thread(target=rst_srv.serve_forever, daemon=True).start()
+        code, listed, _ = wl("/api/tv/watchlist", token=token, server=f"http://127.0.0.1:{rst_srv.server_port}")
+        assert code == 200 and listed["items"][0]["tmdb"] == 155, listed
+        rst_srv.shutdown()
+
+        ui = ui_source()
+        assert "Sign in with Jellyfin" in ui
+        assert "X-Emby-Token" in ui
+        assert "localStorage" not in ui and "sessionStorage" not in ui
+        with open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8") as f:
+            assert "watchlist.py" in f.read()
+        assert app.VERSION == "3.0.0-alpha.1"
+        print("native watchlist tests OK")
+    finally:
+        logging.getLogger("orama-server").removeHandler(catch)
+        logging.getLogger().removeHandler(catch)
+        wl_srv.shutdown()
+        jf_srv.shutdown()
+        redir_srv.shutdown()
+        if prev_jf is None:
+            os.environ.pop("JELLYFIN_URL", None)
+        else:
+            os.environ["JELLYFIN_URL"] = prev_jf
+
+native_watchlist_tests()
+
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

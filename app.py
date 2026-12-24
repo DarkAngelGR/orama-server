@@ -46,6 +46,8 @@ from urllib.parse import unquote, urlencode, urlparse, parse_qs
 
 import requests
 
+import watchlist
+
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLEXTV = "https://plex.tv"
@@ -53,7 +55,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "2.0.0"
+VERSION = "3.0.0-alpha.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -311,6 +313,13 @@ class State:
                     "CREATE TABLE IF NOT EXISTS cleanup_pending (service TEXT, ext_id INTEGER, season INTEGER NOT NULL, "
                     "title TEXT, why TEXT, size INTEGER, last_watched INTEGER, warned_at INTEGER, "
                     "PRIMARY KEY (service, ext_id, season))"
+                )
+                # Native Jellyfin watchlist. Keyed by verified server id + user id.
+                self.db.execute(
+                    "CREATE TABLE IF NOT EXISTS native_watchlist ("
+                    "profile TEXT NOT NULL, kind TEXT NOT NULL, ext_id INTEGER NOT NULL, "
+                    "title TEXT, year INTEGER, added_at INTEGER NOT NULL, "
+                    "PRIMARY KEY (profile, kind, ext_id))"
                 )
 
     def get(self, k, default=None):
@@ -4393,7 +4402,8 @@ def make_handler(syncer, ui_password):
             if self._cross() and origin_allowed(origin, self.headers.get("Host")):
                 self.send_header("Access-Control-Allow-Origin", origin or "*")
                 self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+                self.send_header("Access-Control-Allow-Headers",
+                                 "Content-Type, Authorization, X-Emby-Token, X-MediaBrowser-Token")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Max-Age", "600")
 
@@ -4618,6 +4628,14 @@ def make_handler(syncer, ui_password):
                     return self._send(200, syncer.tv_discover())
                 except requests.RequestException as e:
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Radarr: ")})
+            if p == "/api/tv/watchlist/status":
+                return self._watchlist_status()
+            if p == "/api/tv/watchlist/session":
+                return self._watchlist_session()
+            if p == "/api/tv/watchlist/export":
+                return self._watchlist_export()
+            if p == "/api/tv/watchlist":
+                return self._watchlist_list()
             if p == "/api/tv/person":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
@@ -4730,6 +4748,8 @@ def make_handler(syncer, ui_password):
                 return self._cert_upload()
             if p == "/api/tv/recommend":
                 return self._recommend()
+            if p == "/api/tv/watchlist/login":
+                return self._watchlist_login()
             try:
                 body = self._body()
             except OverflowError:
@@ -4746,6 +4766,14 @@ def make_handler(syncer, ui_password):
                 return self._send(code, obj)
             if p == "/api/updates/certificate/check":
                 return self._send(200, syncer.updater.certificate_check())
+            if p == "/api/tv/watchlist":
+                return self._watchlist_save(body)
+            if p == "/api/tv/watchlist/remove":
+                return self._watchlist_remove(body)
+            if p == "/api/tv/watchlist/request":
+                return self._watchlist_request(body)
+            if p == "/api/tv/watchlist/restore":
+                return self._watchlist_restore(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -4887,6 +4915,111 @@ def make_handler(syncer, ui_password):
                 except Exception as e:
                     return self._send(200, {"ok": False, "error": safe_err(e, syncer.all_secrets() + [key])})
             self._send(404, {"error": "not found"})
+
+        def _watchlist_fail(self, err):
+            # JSON 401 here must not send WWW-Authenticate: a Jellyfin session
+            # failure is not a prompt for the Orama Basic password.
+            return self._send(err.status, {"error": err.message})
+
+        def _watchlist_ready(self):
+            watchlist.require_feature(ui_password)
+
+        def _watchlist_profile(self):
+            self._watchlist_ready()
+            token = watchlist.token_from_headers(self.headers)
+            return watchlist.verify_session(token, version=VERSION)
+
+        def _watchlist_status(self):
+            cfg = Config(syncer.settings.all())
+            lookup = bool(cfg.radarr.enabled or cfg.sonarr.enabled)
+            return self._send(200, watchlist.feature_status(ui_password, lookup))
+
+        def _watchlist_session(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, {"ok": True, "profile": watchlist._public_profile(profile)})
+
+        def _watchlist_list(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, {
+                "ok": True,
+                "profile": watchlist._public_profile(profile),
+                "items": watchlist.list_items(syncer.state, profile["id"]),
+            })
+
+        def _watchlist_export(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, watchlist.export_list(syncer.state, profile))
+
+        def _watchlist_login(self):
+            try:
+                self._watchlist_ready()
+                try:
+                    body = self._body()
+                except OverflowError:
+                    return self._too_large("payload too large")
+                except ValueError:
+                    return self._send(400, {"error": "bad json"})
+                if not isinstance(body, dict):
+                    return self._send(400, {"error": "expected a JSON object"})
+                # Username/password stay in this request. They are not stored or logged.
+                result = watchlist.login(body.get("username"), body.get("password"), version=VERSION)
+                return self._send(200, result)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+
+        def _watchlist_save(self, body):
+            try:
+                profile = self._watchlist_profile()
+                item = watchlist.parse_item(body)
+                saved = watchlist.save_item(syncer.state, profile["id"], item)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, {"ok": True, "item": saved})
+
+        def _watchlist_remove(self, body):
+            try:
+                profile = self._watchlist_profile()
+                item = watchlist.parse_item(body)
+                result = watchlist.remove_item(syncer.state, profile["id"], item)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, result)
+
+        def _watchlist_request(self, body):
+            try:
+                profile = self._watchlist_profile()
+                if not profile["can_request"]:
+                    raise watchlist.WatchlistError(403, "This Jellyfin profile cannot request titles")
+                item = watchlist.parse_item(body)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            kind, ext_id = item["kind"], item["ext_id"]
+            # Tag the Arr add with the verified Jellyfin name; the list itself stays keyed by id.
+            user = re.sub(r"[^\w .@-]", "", profile.get("name") or "")[:40].strip()
+            try:
+                return self._send(200, syncer.tv_request(kind, ext_id, user))
+            except LookupError as e:
+                return self._send(409, {"error": str(e)})
+            except (requests.RequestException, ArrError, RuntimeError) as e:
+                svc = "Radarr" if kind == "movie" else "Sonarr"
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix=f"{svc}: ")})
+
+        def _watchlist_restore(self, body):
+            try:
+                profile = self._watchlist_profile()
+                result = watchlist.restore_list(syncer.state, profile["id"], body)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, result)
 
         def _auto_fetch(self, tid, trigger, *, status_only=False):
             if not ui_password:

@@ -25,6 +25,7 @@ function showPage(name) {
   document.querySelectorAll(".rail a").forEach(a => a.classList.toggle("on", a.dataset.page === name));
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "updates") loadUpdates();
+  if (name === "watchlist") loadWatchlist();
   if (name === "settings") {
     const box = $("#updater-settings");
     if (box) box.scrollIntoView({block: "nearest"});
@@ -419,6 +420,189 @@ $("#certCheck").onclick = async () => {
   const res = await api("/api/updates/certificate/check", {method:"POST", body:"{}"});
   $("#certText").textContent = res.detail || res.error || "No answer.";
   $("#certText").className = "small " + (res.covers_tv ? "ok" : "bad");
+};
+
+let wlToken = "";
+let wlProfile = null;
+let wlLookup = false;
+
+function wlHeaders() {
+  const h = {"Content-Type": "application/json"};
+  if (wlToken) h["X-Emby-Token"] = wlToken;
+  return h;
+}
+async function wlApi(path, opts={}) {
+  const r = await fetch(path, {headers: wlHeaders(), ...opts, headers: {...wlHeaders(), ...(opts.headers || {})}});
+  const text = await r.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; }
+  catch (e) { data = {error: text || ("error " + r.status)}; }
+  if (!r.ok && !data.error) data.error = "error " + r.status;
+  data._status = r.status;
+  return data;
+}
+function wlClearAuth() {
+  wlToken = "";
+  wlProfile = null;
+  const pass = $("#wlPass"); if (pass) pass.value = "";
+}
+function renderWatchlistGate(st) {
+  const gate = $("#wlGate"), appBox = $("#wlApp");
+  if (!st.password_set) {
+    gate.classList.remove("hidden");
+    appBox.classList.add("hidden");
+    gate.innerHTML = `<strong>Password required.</strong> Set <span class="chip">UI_PASSWORD</span> to use the Jellyfin watchlist.`;
+    return false;
+  }
+  if (!st.jellyfin_configured) {
+    gate.classList.remove("hidden");
+    appBox.classList.add("hidden");
+    gate.innerHTML = `<strong>Jellyfin is not configured.</strong> Set <span class="chip">JELLYFIN_URL</span> on the server.`;
+    return false;
+  }
+  gate.classList.add("hidden");
+  appBox.classList.remove("hidden");
+  wlLookup = !!st.lookup;
+  $("#wlSearch").disabled = !wlLookup;
+  $("#wlQuery").placeholder = wlLookup ? "Search movies or shows" : "Lookup is unavailable; save by id";
+  return true;
+}
+function renderWatchlistAuth() {
+  const signedIn = !!wlToken && !!wlProfile;
+  $("#wlSignedOut").classList.toggle("hidden", signedIn);
+  $("#wlSignedIn").classList.toggle("hidden", !signedIn);
+  $("#wlFindCard").classList.toggle("hidden", !signedIn);
+  $("#wlListCard").classList.toggle("hidden", !signedIn);
+  if (signedIn) {
+    $("#wlWho").textContent = wlProfile.name || "Signed in";
+    $("#wlWhoNote").textContent = "This list belongs to the verified Jellyfin profile.";
+  }
+}
+function renderWatchlistItems(items) {
+  const rows = items || [];
+  $("#wlList").innerHTML = rows.length
+    ? `<div class="rowitem head"><span>Title</span><span class="hide-sm">Kind</span><span>Id</span><span></span></div>` +
+      rows.map(x => {
+        const id = x.kind === "movie" ? x.tmdb : x.tvdb;
+        const req = wlProfile && wlProfile.can_request
+          ? `<button class="link" type="button" data-wl-req="${esc(x.kind)}:${esc(id)}">Request</button> `
+          : "";
+        return `<div class="rowitem"><div><strong>${esc(x.title || ((x.kind === "movie" ? "TMDB " : "TVDB ") + id))}</strong>
+          <div class="small muted">${x.year ? esc(x.year) : ""}</div></div>
+          <div class="hide-sm muted">${x.kind === "show" ? "Show" : "Movie"}</div>
+          <div class="muted">${esc(id)}</div>
+          <div>${req}<button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button></div></div>`;
+      }).join("")
+    : `<span class="muted small">Nothing saved yet.</span>`;
+  $("#wlList").querySelectorAll("[data-wl-del]").forEach(b => b.onclick = () => wlRemove(b.dataset.wlDel));
+  $("#wlList").querySelectorAll("[data-wl-req]").forEach(b => b.onclick = () => wlRequest(b.dataset.wlReq));
+}
+async function loadWatchlist() {
+  const st = await wlApi("/api/tv/watchlist/status");
+  if (!renderWatchlistGate(st)) return;
+  renderWatchlistAuth();
+  if (!wlToken) return;
+  const data = await wlApi("/api/tv/watchlist");
+  if (data.error) {
+    if (data._status === 401 || data._status === 403) { wlClearAuth(); renderWatchlistAuth(); }
+    $("#wlIoMsg").textContent = data.error;
+    $("#wlLoginMsg").textContent = data.error;
+    return;
+  }
+  wlProfile = data.profile || wlProfile;
+  renderWatchlistAuth();
+  renderWatchlistItems(data.items);
+}
+async function wlSave(kind, extId, title) {
+  const body = {kind, title: title || ""};
+  if (kind === "movie") body.tmdb = Number(extId); else body.tvdb = Number(extId);
+  const res = await wlApi("/api/tv/watchlist", {method: "POST", body: JSON.stringify(body)});
+  $("#wlFindMsg").textContent = res.error || (res.item && res.item.created === false ? "Already on this list." : "Saved.");
+  if (!res.error) loadWatchlist();
+}
+async function wlRemove(key) {
+  const [kind, id] = key.split(":");
+  const body = {kind};
+  if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
+  const res = await wlApi("/api/tv/watchlist/remove", {method: "POST", body: JSON.stringify(body)});
+  $("#wlFindMsg").textContent = res.error || "Removed.";
+  if (!res.error) loadWatchlist();
+}
+async function wlRequest(key) {
+  const [kind, id] = key.split(":");
+  const body = {kind};
+  if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
+  const res = await wlApi("/api/tv/watchlist/request", {method: "POST", body: JSON.stringify(body)});
+  $("#wlFindMsg").textContent = res.error || ("Request: " + (res.status || "done"));
+}
+$("#wlLogin").onsubmit = async e => {
+  e.preventDefault();
+  const msg = $("#wlLoginMsg");
+  msg.textContent = "Signing in…";
+  const username = $("#wlUser").value;
+  const password = $("#wlPass").value;
+  const res = await wlApi("/api/tv/watchlist/login", {method: "POST", body: JSON.stringify({username, password})});
+  $("#wlPass").value = "";
+  if (res.error || !res.token) { msg.textContent = res.error || "Sign-in failed."; return; }
+  wlToken = res.token;
+  wlProfile = res.profile || null;
+  msg.textContent = "";
+  loadWatchlist();
+};
+$("#wlLogout").onclick = () => { wlClearAuth(); renderWatchlistAuth(); renderWatchlistItems([]); };
+$("#wlSearch").onclick = async () => {
+  const kind = $("#wlKind").value, q = $("#wlQuery").value.trim();
+  if (!wlLookup) { $("#wlFindMsg").textContent = "Lookup is unavailable. Save by TMDB or TVDB id."; return; }
+  if (!q) { $("#wlFindMsg").textContent = "Type a title to search."; return; }
+  $("#wlFindMsg").textContent = "Searching…";
+  const res = await api("/api/tv/lookup?kind=" + encodeURIComponent(kind) + "&q=" + encodeURIComponent(q));
+  if (res.error) { $("#wlFindMsg").textContent = res.error; return; }
+  const items = res.items || [];
+  $("#wlSearchBox").innerHTML = items.length
+    ? items.map(x => {
+        const id = kind === "movie" ? x.tmdb : x.tvdb;
+        return `<div class="rowitem"><div><strong>${esc(x.title)}</strong><div class="small muted">${esc(x.year || "")}</div></div>
+          <div class="hide-sm muted">${esc(x.status || "")}</div>
+          <div class="muted">${esc(id)}</div>
+          <div><button class="link" type="button" data-wl-save="${esc(kind)}:${esc(id)}:${esc(x.title || "")}">Save</button></div></div>`;
+      }).join("")
+    : `<span class="muted small">No matches. Save by id if you already know it.</span>`;
+  $("#wlSearchBox").querySelectorAll("[data-wl-save]").forEach(b => b.onclick = () => {
+    const [k, id, ...rest] = b.dataset.wlSave.split(":");
+    wlSave(k, id, rest.join(":"));
+  });
+  $("#wlFindMsg").textContent = "";
+};
+$("#wlManualSave").onclick = () => {
+  const kind = $("#wlKind").value;
+  const id = $("#wlManualId").value;
+  const title = $("#wlManualTitle").value.trim();
+  if (!id) { $("#wlFindMsg").textContent = "Enter a TMDB or TVDB id."; return; }
+  wlSave(kind, id, title);
+};
+$("#wlExport").onclick = async () => {
+  const res = await wlApi("/api/tv/watchlist/export");
+  if (res.error) { $("#wlIoMsg").textContent = res.error; return; }
+  const blob = new Blob([JSON.stringify(res, null, 2)], {type: "application/json"});
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "orama-watchlist.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  $("#wlIoMsg").textContent = "Exported this profile.";
+};
+$("#wlRestore").onchange = async () => {
+  const file = $("#wlRestore").files[0];
+  $("#wlRestore").value = "";
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    const res = await wlApi("/api/tv/watchlist/restore", {method: "POST", body: JSON.stringify(data)});
+    $("#wlIoMsg").textContent = res.error || `Restored ${res.added || 0}, skipped ${res.skipped || 0}.`;
+    if (!res.error) loadWatchlist();
+  } catch (e) {
+    $("#wlIoMsg").textContent = "That file is not valid JSON.";
+  }
 };
 
 loadSettings();
