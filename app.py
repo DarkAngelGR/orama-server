@@ -55,7 +55,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.0.0-alpha.1"
+VERSION = "3.0.0-alpha.2"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -1990,6 +1990,9 @@ class Syncer:
         rec = os.environ.get("RECOMMEND_API_KEY")
         if rec:
             sec.append(rec)
+        import_tok = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
+        if import_tok:
+            sec.append(import_tok)
         return [x for x in sec if x and len(str(x)) >= 4]
 
     # -- setup helpers
@@ -4664,6 +4667,10 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_export()
             if p == "/api/tv/watchlist":
                 return self._watchlist_list()
+            if p == "/api/tv/watchlist/import":
+                return self._watchlist_import_status()
+            if p == "/api/tv/watchlist/subtitles":
+                return self._watchlist_subtitles()
             if p == "/api/tv/person":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
@@ -4802,6 +4809,8 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_request(body)
             if p == "/api/tv/watchlist/restore":
                 return self._watchlist_restore(body)
+            if p == "/api/tv/watchlist/import":
+                return self._watchlist_import(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -5047,6 +5056,45 @@ def make_handler(syncer, ui_password):
             try:
                 profile = self._watchlist_profile()
                 result = watchlist.restore_list(syncer.state, profile["id"], body)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, result)
+
+        def _watchlist_import_status(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            cfg = Config(syncer.settings.all())
+            status = watchlist.import_status(profile, cfg.plex_token)
+            status["ok"] = True
+            return self._send(200, status)
+
+        def _watchlist_import(self, body):
+            try:
+                profile = self._watchlist_profile()
+                cfg = Config(syncer.settings.all())
+                watchlist.require_import(profile, cfg.plex_token)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            token = watchlist.import_plex_token()
+            plex = Plex(token, syncer.client_id, syncer.state)
+            try:
+                result = watchlist.import_plex_watchlist(syncer.state, profile["id"], plex)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except Exception as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Plex import failed: ")})
+            log.info("Imported Plex watchlist into native list: added %d skipped %d unmatched %d errors %d",
+                     result["added"], result["skipped"], result["unmatched"], result["errors"])
+            return self._send(200, result)
+
+        def _watchlist_subtitles(self):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                query = watchlist.parse_subtitle_query(parse_qs(urlparse(self.path).query))
+                result = watchlist.greek_availability(token, profile, query, version=VERSION)
             except watchlist.WatchlistError as e:
                 return self._watchlist_fail(e)
             return self._send(200, result)

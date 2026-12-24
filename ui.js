@@ -452,7 +452,9 @@ function wlClearAuth() {
   wlProfile = null;
   $("#wlLogin").reset();
   for (const id of ["wlQuery", "wlManualId", "wlManualTitle", "wlRestore"]) $("#"+id).value = "";
-  for (const id of ["wlSearchBox", "wlLoginMsg", "wlFindMsg", "wlIoMsg", "wlWho"]) $("#"+id).textContent = "";
+  for (const id of ["wlSearchBox", "wlLoginMsg", "wlFindMsg", "wlIoMsg", "wlWho", "wlImportMsg", "wlGreekBox"]) $("#"+id).textContent = "";
+  const importCard = $("#wlImportCard");
+  if (importCard) importCard.classList.add("hidden");
   renderWatchlistAuth();
   renderWatchlistItems([]);
 }
@@ -483,10 +485,68 @@ function renderWatchlistAuth() {
   $("#wlSignedIn").classList.toggle("hidden", !signedIn);
   $("#wlFindCard").classList.toggle("hidden", !signedIn);
   $("#wlListCard").classList.toggle("hidden", !signedIn);
+  if (!signedIn) $("#wlImportCard").classList.add("hidden");
   if (signedIn) {
     $("#wlWho").textContent = wlProfile.name || "Signed in";
     $("#wlWhoNote").textContent = "This list belongs to the verified Jellyfin profile.";
   }
+}
+function greekLabel(code) {
+  return {full: "Greek dialogue", forced: "Forced Greek only", none: "No Greek subtitles", unknown: "Greek unknown"}[code] || "Greek unknown";
+}
+async function wlShowImport() {
+  const card = $("#wlImportCard");
+  if (!wlToken || !wlProfile || !wlProfile.admin) {
+    card.classList.add("hidden");
+    return;
+  }
+  const st = await wlApi("/api/tv/watchlist/import");
+  if (!st) return;
+  card.classList.remove("hidden");
+  $("#wlImport").disabled = !st.available;
+  $("#wlImportMsg").textContent = st.available
+    ? "Ready. Import saves titles into this list only."
+    : (st.reason || st.error || "Import is unavailable.");
+}
+async function wlGreek(kind, id) {
+  const box = $("#wlGreekBox");
+  box.textContent = "Checking Greek subtitles…";
+  const q = kind === "movie"
+    ? "/api/tv/watchlist/subtitles?kind=movie&tmdb=" + encodeURIComponent(id)
+    : "/api/tv/watchlist/subtitles?kind=show&tvdb=" + encodeURIComponent(id);
+  const res = await wlApi(q);
+  if (!res) return;
+  if (res.error) { box.textContent = res.error; return; }
+  if (kind === "show") {
+    const eps = res.episodes || [];
+    if (!res.found) { box.textContent = "This show is not in the Jellyfin library."; return; }
+    if (!eps.length) { box.textContent = "No episodes found for this show."; return; }
+    box.innerHTML = `<div class="small">Choose an episode for Greek subtitle availability.</div>` +
+      eps.map(ep => `<button class="link" type="button" data-wl-ep="${esc(ep.season)}:${esc(ep.episode)}">S${esc(ep.season)}E${esc(ep.episode)} ${esc(ep.title || "")}</button>`).join(" ");
+    box.querySelectorAll("[data-wl-ep]").forEach(b => {
+      b.onclick = () => wlGreekEpisode(id, b.dataset.wlEp);
+    });
+    return;
+  }
+  if (!res.found) { box.textContent = "This movie is not in the Jellyfin library."; return; }
+  const versions = res.versions || [];
+  box.textContent = versions.length
+    ? versions.map(v => (v.label || "Version") + ": " + greekLabel(v.greek)).join(" · ")
+    : greekLabel(res.greek);
+}
+async function wlGreekEpisode(tvdb, spec) {
+  const [season, episode] = String(spec).split(":");
+  const box = $("#wlGreekBox");
+  box.textContent = "Checking Greek subtitles…";
+  const res = await wlApi("/api/tv/watchlist/subtitles?kind=episode&tvdb=" + encodeURIComponent(tvdb)
+    + "&season=" + encodeURIComponent(season) + "&episode=" + encodeURIComponent(episode));
+  if (!res) return;
+  if (res.error) { box.textContent = res.error; return; }
+  if (!res.found) { box.textContent = "That episode is not in the Jellyfin library."; return; }
+  const versions = res.versions || [];
+  box.textContent = "S" + season + "E" + episode + " · " + (versions.length
+    ? versions.map(v => (v.label || "Version") + ": " + greekLabel(v.greek)).join(" · ")
+    : greekLabel(res.greek));
 }
 function renderWatchlistItems(items) {
   const rows = items || [];
@@ -501,12 +561,19 @@ function renderWatchlistItems(items) {
           <div class="small muted">${x.year ? esc(x.year) : ""}</div></div>
           <div class="hide-sm muted">${x.kind === "show" ? "Show" : "Movie"}</div>
           <div class="muted">${esc(id)}</div>
-          <div>${req}<button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button>
+          <div>${req}<button class="link" type="button" data-wl-subs="${esc(x.kind)}:${esc(id)}">Greek</button>
+            <button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button>
             <div class="small muted" role="status"></div></div></div>`;
       }).join("")
     : `<span class="muted small">Nothing saved yet.</span>`;
   $("#wlList").querySelectorAll("[data-wl-del],[data-wl-req]").forEach(b => {
     b.onclick = () => wlListAction(b);
+  });
+  $("#wlList").querySelectorAll("[data-wl-subs]").forEach(b => {
+    b.onclick = () => {
+      const [kind, id] = b.dataset.wlSubs.split(":");
+      wlGreek(kind, id);
+    };
   });
 }
 let wlLoad = 0;
@@ -532,6 +599,7 @@ async function loadWatchlist() {
   wlProfile = data.profile || wlProfile;
   renderWatchlistAuth();
   renderWatchlistItems(data.items);
+  wlShowImport();
 }
 async function wlSave(kind, extId, title, year) {
   const body = {kind, title: title || "", year};
@@ -582,6 +650,20 @@ $("#wlLogin").onsubmit = async e => {
   loadWatchlist();
 };
 $("#wlLogout").onclick = wlClearAuth;
+$("#wlImport").onclick = async () => {
+  const btn = $("#wlImport");
+  const msg = $("#wlImportMsg");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  msg.textContent = "Importing…";
+  const res = await wlApi("/api/tv/watchlist/import", {method: "POST", body: "{}"});
+  btn.disabled = false;
+  if (!res) return;
+  if (res.error) { msg.textContent = res.error; return; }
+  msg.textContent = `Imported ${res.added || 0}, skipped ${res.skipped || 0}, unmatched ${res.unmatched || 0}, errors ${res.errors || 0}`
+    + (res.truncated ? ". Import again to continue." : ".");
+  loadWatchlist();
+};
 $("#wlSearch").onclick = async () => {
   const kind = $("#wlKind").value, q = $("#wlQuery").value.trim();
   if (!wlLookup) { $("#wlFindMsg").textContent = "Lookup is unavailable. Save by TMDB or TVDB id."; return; }

@@ -1,6 +1,8 @@
 import json, os, re, tempfile
+import urllib.parse
 import requests
 import app
+import watchlist
 
 def ui_source():
     chunks = []
@@ -3718,7 +3720,39 @@ def native_watchlist_tests():
         "lim": {"password": "pw-lim-secret", "token": "tok-lim-secret",
                 "user": {"Id": "user-lim", "ServerId": "srv-home", "Name": "Limited",
                          "Policy": {**OPEN_POLICY, "EnableAllFolders": False}}},
+        "adm": {"password": "pw-adm-secret", "token": "tok-adm-secret",
+                "user": {"Id": "user-adm", "ServerId": "srv-home", "Name": "Admin",
+                         "Policy": {**OPEN_POLICY, "IsAdministrator": True}}},
     }
+    jf_movies = [
+        {"Id": "movie-decoy", "Name": "Decoy", "Type": "Movie", "ProviderIds": {"Tmdb": "1"},
+         "MediaSources": [{"Id": "d1", "Name": "/secret/decoy.mkv", "Path": "/secret/decoy.mkv", "Container": "mkv",
+                           "MediaStreams": [{"Type": "Video"}, {"Type": "Subtitle", "Language": "eng"}]}]},
+        {"Id": "movie-inc", "Name": "Inception", "Type": "Movie", "ProviderIds": {"Tmdb": "27205"},
+         "MediaSources": [
+             {"Id": "v1", "Name": "/data/movies/Inception.mkv", "Path": "/data/movies/Inception.mkv", "Container": "mkv",
+              "MediaStreams": [{"Type": "Video"}, {"Type": "Subtitle", "Language": "ell", "IsForced": False}]},
+             {"Id": "v2", "Name": "Inception.2160p.mkv", "Path": "/secret/path/Inception.2160p.mkv", "Container": "mkv"},
+         ],
+         "MediaStreams": [{"Type": "Subtitle", "Language": "ell"}]},
+        {"Id": "movie-unknown", "Name": "Unknown Subs", "Type": "Movie", "ProviderIds": {"Tmdb": "155"},
+         "MediaSources": [{"Id": "u1", "Container": "mp4"}]},
+    ]
+    jf_series = [
+        {"Id": "series-bb", "Name": "Breaking Bad", "Type": "Series", "ProviderIds": {"Tvdb": "81189"}},
+    ]
+    jf_episodes = [
+        {"Id": "ep-other", "Name": "Pilot", "Type": "Episode", "SeriesId": "series-other",
+         "ParentIndexNumber": 1, "IndexNumber": 1},
+        {"Id": "ep-bb-1", "Name": "Pilot", "Type": "Episode", "SeriesId": "series-bb",
+         "ParentIndexNumber": 1, "IndexNumber": 1,
+         "MediaSources": [{"Id": "e1", "Name": "/shows/bb/s01e01.mkv", "Path": "/shows/bb/s01e01.mkv", "Container": "mkv",
+                           "MediaStreams": [{"Type": "Subtitle", "Language": "Greek, Modern (1453-)", "IsForced": True}]}]},
+        {"Id": "ep-bb-2", "Name": "Cat's in the Bag", "Type": "Episode", "SeriesId": "series-bb",
+         "ParentIndexNumber": 1, "IndexNumber": 2,
+         "MediaSources": [{"Id": "e2", "Container": "mkv",
+                           "MediaStreams": [{"Type": "Video"}, {"Type": "Audio"}]}]},
+    ]
     token_user = {v["token"]: v["user"] for v in jf_users.values()}
     jf_hits = []
 
@@ -3762,13 +3796,42 @@ def native_watchlist_tests():
             jf_hits.append(("GET", self.path))
             if self.path.startswith("/redirect-me"):
                 return self._send(302, redirect="http://127.0.0.1/Users/Me")
-            if self.path.rstrip("/") != "/Users/Me":
-                return self._send(404, {"error": "no"})
+            parsed = urllib.parse.urlparse(self.path)
             tok = (self.headers.get("X-Emby-Token") or "").strip()
             user = token_user.get(tok)
+            if parsed.path.rstrip("/") == "/Users/Me":
+                if not user:
+                    return self._send(401, {"error": "bad token"})
+                return self._send(200, user)
+            if parsed.path.rstrip("/") != "/Items":
+                return self._send(404, {"error": "no"})
             if not user:
                 return self._send(401, {"error": "bad token"})
-            return self._send(200, user)
+            qs = urllib.parse.parse_qs(parsed.query)
+            def one(name, default=""):
+                return (qs.get(name) or [default])[0]
+            # 12.4 ignores AnyProviderIdEquals and would otherwise return the wrong title.
+            ids = one("Ids")
+            include = one("IncludeItemTypes")
+            parent = one("ParentId")
+            if ids:
+                pool = jf_movies + jf_series + jf_episodes
+                hit = [row for row in pool if row["Id"] == ids]
+                return self._send(200, {"Items": hit, "TotalRecordCount": len(hit)})
+            if include == "Episode" or parent:
+                rows = [row for row in jf_episodes if not parent or row.get("SeriesId") == parent or row.get("ParentId") == parent]
+                # Include a foreign episode so callers must filter by series.
+                if parent:
+                    rows = jf_episodes
+                start = int(one("StartIndex", "0") or 0)
+                limit = int(one("Limit", "100") or 100)
+                page = rows[start:start + limit]
+                return self._send(200, {"Items": page, "TotalRecordCount": len(rows)})
+            pool = jf_series if include == "Series" else jf_movies
+            start = int(one("StartIndex", "0") or 0)
+            limit = int(one("Limit", "100") or 100)
+            page = pool[start:start + limit]
+            return self._send(200, {"Items": page, "TotalRecordCount": len(pool)})
 
     class RedirectJF(Jellyfin):
         def do_GET(self):
@@ -3984,13 +4047,95 @@ def native_watchlist_tests():
         assert code == 200 and listed["items"][0]["tmdb"] == 155, listed
         rst_srv.shutdown()
 
+        # Greek language labels from Jellyfin 12.4, and no top-level fallback across versions.
+        assert watchlist.greek_language("ell") and watchlist.greek_language("Greek, Modern (1453-)")
+        assert not watchlist.greek_language("eng")
+        versions = watchlist.classify_greek_versions(jf_movies[1])
+        assert versions[0]["greek"] == "full" and versions[1]["greek"] == "unknown", versions
+        dumped = json.dumps(versions)
+        assert "/data/" not in dumped and "/secret/" not in dumped and "Inception.mkv" not in dumped
+
+        code, login_adm, _ = wl("/api/tv/watchlist/login", {"username": "adm", "password": "pw-adm-secret"})
+        assert code == 200 and login_adm["profile"]["admin"] is True, login_adm
+        adm = login_adm["token"]
+
+        # Library scan must not trust AnyProviderIdEquals; details stay path-free.
+        code, greek, _ = wl("/api/tv/watchlist/subtitles?kind=movie&tmdb=27205", token=adm)
+        assert code == 200 and greek["found"] is True, greek
+        assert [v["greek"] for v in greek["versions"]] == ["full", "unknown"], greek
+        blob = json.dumps(greek)
+        assert "/data/" not in blob and "/secret/" not in blob and "tok-adm-secret" not in blob
+        code, missing, _ = wl("/api/tv/watchlist/subtitles?kind=movie&tmdb=999999", token=adm)
+        assert code == 200 and missing["found"] is False and missing["greek"] == "unknown", missing
+        code, show, _ = wl("/api/tv/watchlist/subtitles?kind=show&tvdb=81189", token=adm)
+        assert code == 200 and show["found"] is True, show
+        assert {(e["season"], e["episode"]) for e in show["episodes"]} == {(1, 1), (1, 2)}
+        code, ep, _ = wl("/api/tv/watchlist/subtitles?kind=episode&tvdb=81189&season=1&episode=1", token=adm)
+        assert code == 200 and ep["versions"][0]["greek"] == "forced", ep
+        code, ep2, _ = wl("/api/tv/watchlist/subtitles?kind=episode&tvdb=81189&season=1&episode=2", token=adm)
+        assert ep2["versions"][0]["greek"] == "none", ep2
+        code, kid_subs, _ = wl("/api/tv/watchlist/subtitles?kind=movie&tmdb=27205", token="tok-kid-secret")
+        assert code == 403, kid_subs
+
+        # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
+        prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
+        os.environ["ORAMA_IMPORT_PLEX_TOKEN"] = "import-plex-token"
+        try:
+            code, st, _ = wl("/api/tv/watchlist/import", token=token)
+            assert code == 200 and st["available"] is False and st["admin"] is False, st
+            code, denied, _ = wl("/api/tv/watchlist/import", {}, token=token)
+            assert code == 403, denied
+            s.settings.update({"plex_token": "tok-from-pin"})
+            code, blocked, _ = wl("/api/tv/watchlist/import", token=adm)
+            assert code == 200 and blocked["available"] is False and blocked["plex_sync_configured"] is True, blocked
+            code, blocked_run, _ = wl("/api/tv/watchlist/import", {}, token=adm)
+            assert code == 409, blocked_run
+            s.settings.update({"plex_token": ""})
+            code, ready, _ = wl("/api/tv/watchlist/import", token=adm)
+            assert code == 200 and ready["available"] is True, ready
+            wl("/api/tv/watchlist", {"kind": "movie", "tmdb": 27205, "title": "Keep this title", "year": 2010}, token=adm)
+            calls.clear()
+            code, imported, _ = wl("/api/tv/watchlist/import", {}, token=adm)
+            assert code == 200 and imported["added"] >= 1, imported
+            assert imported["skipped"] >= 1, imported
+            kept = next(x for x in imported["items"] if x.get("tmdb") == 27205)
+            assert kept["title"] == "Keep this title" and kept["year"] == 2010, kept
+            assert any(x.get("tvdb") == 81189 for x in imported["items"])
+            assert not [c for c in calls if c[0] == "POST" and str(c[1]).endswith(("/movie", "/series"))]
+            joined = "\n".join(logs)
+            assert "import-plex-token" not in joined and "import-plex-token" not in json.dumps(imported)
+            code, again, _ = wl("/api/tv/watchlist/import", {}, token=adm)
+            assert again["added"] == 0 and again["skipped"] >= 2, again
+            old_max = watchlist.IMPORT_PLEX_MAX
+            watchlist.IMPORT_PLEX_MAX = 1
+            try:
+                other = tempfile.mkdtemp()
+                other_sync = app.Syncer(other)
+                other_srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(other_sync, wl_pw))
+                threading.Thread(target=other_srv.serve_forever, daemon=True).start()
+                other_base = f"http://127.0.0.1:{other_srv.server_port}"
+                code, first, _ = wl("/api/tv/watchlist/import", {}, token=adm, server=other_base)
+                assert code == 200 and first["added"] == 1 and first["truncated"] is True, first
+                code, second, _ = wl("/api/tv/watchlist/import", {}, token=adm, server=other_base)
+                assert code == 200 and second["added"] == 1, second
+                other_srv.shutdown()
+            finally:
+                watchlist.IMPORT_PLEX_MAX = old_max
+        finally:
+            s.settings.update({"plex_token": ""})
+            if prev_import is None:
+                os.environ.pop("ORAMA_IMPORT_PLEX_TOKEN", None)
+            else:
+                os.environ["ORAMA_IMPORT_PLEX_TOKEN"] = prev_import
+
         ui = ui_source()
         assert "Sign in with Jellyfin" in ui
         assert "X-Emby-Token" in ui
+        assert "Import Plex watchlist" in ui and "Greek" in ui
         assert "localStorage" not in ui and "sessionStorage" not in ui
         with open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8") as f:
             assert "watchlist.py" in f.read()
-        assert app.VERSION == "3.0.0-alpha.1"
+        assert app.VERSION == "3.0.0-alpha.2"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)

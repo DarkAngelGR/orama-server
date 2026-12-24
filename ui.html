@@ -89,6 +89,14 @@
           <div id="wlIoMsg" class="small muted"></div>
         </div>
       </section>
+      <section class="card hidden" id="wlImportCard">
+        <h2>Import from Plex</h2>
+        <p class="small muted">One-time save of the Plex owner watchlist into this Jellyfin list. Titles are saved only. Nothing is sent to Sonarr or Radarr. The import token stays on the server.</p>
+        <div class="hero-row tight">
+          <button id="wlImport" class="primary" type="button">Import Plex watchlist</button>
+          <span id="wlImportMsg" class="small muted"></span>
+        </div>
+      </section>
       <section class="card hidden" id="wlFindCard">
         <h2>Add a title</h2>
         <div class="toolbar">
@@ -109,6 +117,7 @@
       <section class="card hidden" id="wlListCard">
         <h2>Saved titles</h2>
         <div id="wlList" class="list"><span class="muted small">Nothing saved yet.</span></div>
+        <div id="wlGreekBox" class="small muted"></div>
       </section>
     </div>
   </section>
