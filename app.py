@@ -4835,6 +4835,8 @@ def make_handler(syncer, ui_password):
                 syncer.wake.set()
                 return self._send(202, {"queued": True})
             if p == "/api/tv/delete":
+                if not self._jellyfin_request_gate():
+                    return
                 kind = body.get("kind")
                 if kind not in ("movie", "show"):
                     return self._send(400, {"error": "kind must be movie or show"})
@@ -4860,7 +4862,7 @@ def make_handler(syncer, ui_password):
                 search_again = p.endswith("/search-again")
                 if search_again and not ui_password:
                     return self._send(403, {"error": "Set a Watchlist Sync password to allow Search again"})
-                if search_again and not self._jellyfin_request_gate():
+                if not self._jellyfin_request_gate():
                     return
                 kind = body.get("kind")
                 if kind not in ("movie", "show"):

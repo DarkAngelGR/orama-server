@@ -393,6 +393,43 @@ await vm.runInContext("loadWatchlist()", sandbox);
 await flush();
 assert($("#wlImportMsg").textContent.includes("Imported 1"), "Later refresh must keep the import summary");
 
+// Continue (offset > 0) failure must keep the batch retryable and accumulate prior totals.
+let continueFailOnce = true;
+const continueOffsets = [];
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "POST") {
+    continueOffsets.push(body.offset);
+    if (body.offset === 0) {
+      return jsonResponse({added: 2, skipped: 0, unmatched: 1, errors: 0, truncated: true, next_offset: 1, items});
+    }
+    assert(body.offset === 1, "Continue must send next_offset from the previous batch");
+    if (continueFailOnce) {
+      continueFailOnce = false;
+      return jsonResponse({error: "Plex import failed"}, 502);
+    }
+    return jsonResponse({added: 3, skipped: 0, unmatched: 0, errors: 0, truncated: false, next_offset: null, items});
+  }
+});
+$("#wlImport").click();
+await wait(40);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Imported 2"), "First batch summary must be visible before Continue");
+assert($("#wlImportMsg").textContent.includes("unmatched 1"), "First batch unmatched titles must be in the summary");
+assert(!$("#wlImportContinue").classList.contains("hidden"), "Continue must appear after a truncated first batch");
+$("#wlImportContinue").click();
+await wait(40);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Plex import failed"), "A failed Continue must show the error text");
+assert(!$("#wlImportMsg").textContent.includes("Imported 2"), "A failed Continue must not keep the prior summary");
+assert(!$("#wlImportContinue").classList.contains("hidden"), "Continue must stay visible after a failed next batch");
+assert(!$("#wlImportContinue").disabled, "Continue must stay enabled so the user can retry");
+$("#wlImportContinue").click();
+await wait(40);
+await flush();
+assert(continueOffsets.filter(offset => offset === 1).length === 2, "Retrying Continue must send offset 1 again");
+assert($("#wlImportMsg").textContent.includes("Imported 5"), "Retrying Continue must accumulate the first batch totals");
+assert($("#wlImportMsg").textContent.includes("unmatched 1"), "Retrying Continue must keep unmatched titles from the first batch");
+
 // Failed fresh import after a truncated batch must hide Continue.
 let truncatedReady = false;
 fetchImpl = defaultFetch(async (pathName, method, body) => {

@@ -4083,17 +4083,25 @@ def native_watchlist_tests():
         assert series and series["Id"] == "series-bb" and series["Name"] == "Breaking Bad", series
         assert not any("Ids=" in path or "MediaSources" in path for method, path in jf_hits if method == "GET"), jf_hits
 
-        # Restricted Jellyfin TVs cannot bypass Search again or auto-fetch.
+        # Restricted Jellyfin TVs cannot bypass Search again, auto-fetch, request, or delete.
         code, denied_search, _ = wl("/api/tv/search-again", {"kind": "movie", "tmdb": 27205}, token="tok-kid-secret")
         assert code == 403, denied_search
         code, denied_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "kid-auto"}, token="tok-kid-secret")
         assert code == 403, denied_auto
         code, denied_auto_get, _ = wl("/api/tv/auto-fetch?tmdb=27205&triggerId=kid-auto", token="tok-kid-secret")
         assert code == 403, denied_auto_get
+        code, denied_request, _ = wl("/api/tv/request", {"kind": "movie", "tmdb": 27205}, token="tok-kid-secret")
+        assert code == 403, denied_request
+        code, denied_delete, _ = wl("/api/tv/delete", {"kind": "movie", "tmdb": 27205}, token="tok-kid-secret")
+        assert code == 403, denied_delete
         code, plex_search, _ = wl("/api/tv/search-again", {"kind": "movie", "tmdb": 27205})
         assert code != 403, plex_search
         code, plex_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "plex-auto"})
         assert code != 403, plex_auto
+        code, plex_request, _ = wl("/api/tv/request", {"kind": "movie", "tmdb": 27205})
+        assert code != 403, plex_request
+        code, plex_delete, _ = wl("/api/tv/delete", {"kind": "movie", "tmdb": 27205})
+        assert code != 403, plex_delete
 
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
         prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
