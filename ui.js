@@ -486,7 +486,8 @@ function wlClearAuth() {
   if (importCard) importCard.classList.add("hidden");
   renderWatchlistAuth();
   renderWatchlistItems([]);
-  if (typeof renderDiscoveryGate === "function") renderDiscoveryGate();
+  if (typeof clearDiscoveryState === "function") clearDiscoveryState();
+  else if (typeof renderDiscoveryGate === "function") renderDiscoveryGate();
 }
 function renderWatchlistGate(st) {
   const gate = $("#wlGate"), appBox = $("#wlApp");
@@ -1041,6 +1042,11 @@ $("#wlRestore").onchange = async () => {
   }
 };
 
+let discFollowSeq = 0;
+let discFranchiseSeq = 0;
+let discCalendarSeq = 0;
+let discSharedSeq = 0;
+
 function renderDiscoveryGate() {
   const gate = $("#discGate");
   if (!gate) return;
@@ -1053,6 +1059,28 @@ function renderDiscoveryGate() {
   }
 }
 
+function clearDiscoveryState() {
+  discFollowSeq++;
+  discFranchiseSeq++;
+  discCalendarSeq++;
+  discSharedSeq++;
+  const followName = $("#discFollowName");
+  if (followName) followName.value = "";
+  for (const id of ["discFollowMsg", "discFranchiseMsg", "discSharedMsg", "discCalendarMsg"]) {
+    const el = $("#" + id);
+    if (el) el.textContent = "";
+  }
+  const followList = $("#discFollowList");
+  if (followList) followList.innerHTML = `<span class="muted small">Sign in on the Watchlist page to follow people.</span>`;
+  const franchiseList = $("#discFranchiseList");
+  if (franchiseList) franchiseList.innerHTML = `<span class="muted small">Sign in on the Watchlist page to check franchises.</span>`;
+  const sharedList = $("#discSharedList");
+  if (sharedList) sharedList.innerHTML = `<span class="muted small">Compare two people to list titles they share.</span>`;
+  const calendarList = $("#discCalendarList");
+  if (calendarList) calendarList.innerHTML = `<span class="muted small">Upcoming episodes and movie dates for the next 30 days.</span>`;
+  renderDiscoveryGate();
+}
+
 function discAir(value) {
   const text = String(value || "");
   return text ? text.slice(0, 10) : "";
@@ -1061,12 +1089,18 @@ function discAir(value) {
 async function loadDiscoveryFollows() {
   const box = $("#discFollowList");
   if (!box) return;
+  const seq = ++discFollowSeq;
+  const generation = wlGeneration;
   if (!wlToken) {
     box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to follow people.</span>`;
     return;
   }
   const data = await wlApi("/api/tv/watchlist/follows");
-  if (!data) return;
+  if (seq !== discFollowSeq || generation !== wlGeneration) return;
+  if (!data) {
+    $("#discFollowMsg").textContent = "";
+    return;
+  }
   if (data.error) {
     $("#discFollowMsg").textContent = data.error;
     return;
@@ -1094,13 +1128,20 @@ async function loadDiscoveryFollows() {
 async function loadDiscoveryFranchises() {
   const box = $("#discFranchiseList");
   if (!box) return;
+  const seq = ++discFranchiseSeq;
+  const generation = wlGeneration;
   if (!wlToken) {
     box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to check franchises.</span>`;
+    $("#discFranchiseMsg").textContent = "";
     return;
   }
   $("#discFranchiseMsg").textContent = "Checking saved movies…";
   const data = await wlApi("/api/tv/watchlist/franchises");
-  if (!data) return;
+  if (seq !== discFranchiseSeq || generation !== wlGeneration) return;
+  if (!data) {
+    $("#discFranchiseMsg").textContent = "";
+    return;
+  }
   if (data.error) {
     $("#discFranchiseMsg").textContent = data.error;
     return;
@@ -1122,10 +1163,17 @@ async function loadDiscoveryFranchises() {
 async function loadDiscoveryCalendar() {
   const box = $("#discCalendarList");
   if (!box) return;
+  const seq = ++discCalendarSeq;
+  const generation = wlGeneration;
+  const signedIn = !!wlToken;
   $("#discCalendarMsg").textContent = "Loading calendar…";
   const path = "/api/tv/calendar?days=30";
-  const data = wlToken ? await wlApi(path) : await api(path);
-  if (!data) return;
+  const data = signedIn ? await wlApi(path) : await api(path);
+  if (seq !== discCalendarSeq || generation !== wlGeneration) return;
+  if (!data) {
+    $("#discCalendarMsg").textContent = "";
+    return;
+  }
   if (data.error) {
     $("#discCalendarMsg").textContent = data.error;
     return;
@@ -1174,8 +1222,10 @@ if (discSharedForm) discSharedForm.onsubmit = async e => {
   const a = ($("#discPersonA").value || "").trim();
   const b = ($("#discPersonB").value || "").trim();
   if (!a || !b) { $("#discSharedMsg").textContent = "Enter two names."; return; }
+  const seq = ++discSharedSeq;
   $("#discSharedMsg").textContent = "Comparing…";
   const data = await api("/api/tv/person/shared?q_a=" + encodeURIComponent(a) + "&q_b=" + encodeURIComponent(b));
+  if (seq !== discSharedSeq) return;
   if (data.error) {
     $("#discSharedMsg").textContent = data.error;
     $("#discSharedList").innerHTML = `<span class="muted small">No shared titles to show.</span>`;

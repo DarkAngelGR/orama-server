@@ -762,6 +762,152 @@ await flush();
 assert(fetchLog.some(x => x.path === "/api/tv/watchlist/franchises"), "Franchise refresh must call the franchises endpoint");
 assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Discovery must keep the Jellyfin token in memory");
 
+$("#discFollowName").value = "Keep Me";
+$("#discFollowMsg").textContent = "Following someone.";
+$("#discFranchiseMsg").textContent = "Checking saved movies…";
+$("#discSharedMsg").textContent = "Compare failed.";
+$("#discCalendarMsg").textContent = "Calendar failed.";
+vm.runInContext("wlClearAuth()", sandbox);
+assert(!$("#discFollowList").textContent.includes("Tom Hanks"), "Logout must clear the followed people list");
+assert(!$("#discFranchiseList").textContent.includes("Saga"), "Logout must clear franchise results");
+assert(!$("#discFollowMsg").textContent, "Logout must clear the follow message");
+assert(!$("#discFranchiseMsg").textContent, "Logout must clear the franchise message");
+assert(!$("#discFollowName").value, "Logout must clear the follow name field");
+assert(!$("#discSharedMsg").textContent && !$("#discCalendarMsg").textContent,
+  "Logout must clear shared and calendar messages");
+assert($("#discFollowList").textContent.includes("Sign in"), "Logout must restore the signed-out follow prompt");
+
+await signIn();
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/watchlist/follows" && method === "GET") {
+    return jsonResponse({ok: true, items: [{person_id: 31, name: "Tom Hanks", thumb: "", added_at: 1, last_checked_at: 0}]});
+  }
+  if (pathName === "/api/tv/watchlist/franchises") {
+    return jsonResponse({ok: true, items: [{
+      tmdb: 77, title: "Saga", owned_count: 1, total_count: 2, missing_count: 1, complete: false,
+      movies: [{title: "One", year: 2001, hasFile: true}, {title: "Two", year: 2003, hasFile: false}],
+    }]});
+  }
+  if (pathName.startsWith("/api/tv/calendar")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "movie", release_type: "cinemas", title: "Cinema Night", air: "2026-12-28T00:00:00Z"},
+    ]});
+  }
+});
+await vm.runInContext("loadDiscovery()", sandbox);
+await flush();
+await wait(20);
+assert($("#discFollowList").textContent.includes("Tom Hanks"), "Discovery must reload after signing back in");
+
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/tv/watchlist/franchises") {
+    return jsonResponse({error: "Please sign in again."}, 401);
+  }
+});
+$("#discFranchiseBtn").click();
+await wait(20);
+await flush();
+assert(!$("#discFranchiseMsg").textContent.includes("Checking saved movies"),
+  "A 401 franchise load must not stay stuck on Checking saved movies");
+assert(!vm.runInContext("wlToken", sandbox), "A 401 must sign the dashboard out");
+
+await signIn();
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/follows" && method === "GET") {
+    return jsonResponse({ok: true, items: [{person_id: 31, name: "Tom Hanks", thumb: "", added_at: 1, last_checked_at: 0}]});
+  }
+  if (pathName === "/api/tv/watchlist/franchises") {
+    return jsonResponse({ok: true, items: []});
+  }
+  if (pathName.startsWith("/api/tv/calendar")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "movie", release_type: "cinemas", title: "Cinema Night", air: "2026-12-28T00:00:00Z"},
+    ]});
+  }
+});
+await vm.runInContext("loadDiscovery()", sandbox);
+await flush();
+
+let releaseSharedFirst, releaseSharedSecond;
+let sharedWave = 0;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName.startsWith("/api/tv/person/shared")) {
+    sharedWave++;
+    const wave = sharedWave;
+    if (wave === 1) {
+      await new Promise(r => { releaseSharedFirst = r; });
+      return jsonResponse({ok: true, people: [{name: "Old A"}, {name: "Old B"}],
+        shared: [{kind: "movie", title: "Stale Title", year: 1990}]});
+    }
+    await new Promise(r => { releaseSharedSecond = r; });
+    return jsonResponse({ok: true, people: [{name: "Tom Hanks"}, {name: "Meg Ryan"}],
+      shared: [{kind: "movie", title: "Shared Hit", year: 2026}]});
+  }
+});
+$("#discPersonA").value = "Old A";
+$("#discPersonB").value = "Old B";
+$("#discSharedForm").dispatch("submit");
+await wait(10);
+assert(typeof releaseSharedFirst === "function", "The first compare must still be in flight");
+$("#discPersonA").value = "Tom Hanks";
+$("#discPersonB").value = "Meg Ryan";
+$("#discSharedForm").dispatch("submit");
+await wait(10);
+assert(typeof releaseSharedSecond === "function", "The newer compare must start immediately");
+releaseSharedSecond();
+await wait(20);
+await flush();
+assert($("#discSharedList").textContent.includes("Shared Hit"), "The newer compare must render");
+releaseSharedFirst();
+await wait(20);
+await flush();
+assert($("#discSharedList").textContent.includes("Shared Hit"),
+  "An older compare must not overwrite the newer shared results");
+assert(!$("#discSharedList").textContent.includes("Stale Title"),
+  "Out-of-order compare results must be ignored");
+
+vm.runInContext("wlClearAuth()", sandbox);
+let releaseStaleCalendar;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName.startsWith("/api/tv/calendar")) {
+    await new Promise(r => { releaseStaleCalendar = r; });
+    return jsonResponse({ok: true, items: [
+      {kind: "movie", release_type: "cinemas", title: "Stale Public Film", air: "2026-12-25T00:00:00Z"},
+    ]});
+  }
+});
+const staleCalendar = vm.runInContext("loadDiscoveryCalendar()", sandbox);
+await wait(10);
+assert(typeof releaseStaleCalendar === "function", "The signed-out calendar load must still be in flight");
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/follows" && method === "GET") {
+    return jsonResponse({ok: true, items: []});
+  }
+  if (pathName === "/api/tv/watchlist/franchises") {
+    return jsonResponse({ok: true, items: []});
+  }
+  if (pathName.startsWith("/api/tv/calendar")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "show", release_type: "followed", title: "Signed Calendar Show", air: "2026-12-29T00:00:00Z",
+        followed_by: ["Tom Hanks"]},
+    ]});
+  }
+});
+await signIn();
+await vm.runInContext("loadDiscovery()", sandbox);
+await flush();
+await wait(20);
+assert($("#discCalendarList").textContent.includes("Signed Calendar Show"),
+  "Signed-in calendar must render followed releases");
+releaseStaleCalendar();
+await staleCalendar;
+await wait(20);
+await flush();
+assert($("#discCalendarList").textContent.includes("Signed Calendar Show"),
+  "A stale signed-out calendar must not overwrite the signed-in calendar");
+assert(!$("#discCalendarList").textContent.includes("Stale Public Film"),
+  "An unauthenticated in-flight calendar must not replace newer signed-in state");
+
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
 console.log("dashboard tests OK");

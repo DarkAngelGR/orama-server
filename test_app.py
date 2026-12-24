@@ -4715,6 +4715,7 @@ def discovery_tests():
     import base64 as b64
     import logging
     import threading
+    from datetime import datetime, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from unittest.mock import patch
 
@@ -4778,6 +4779,25 @@ def discovery_tests():
 
         tmdb_hits = []
         arr_writes = []
+        ext_hits = []
+
+        def many_credits(prefix):
+            cast = []
+            for i in range(42):
+                cast.append({
+                    "id": prefix * 1000 + i, "media_type": "movie",
+                    "title": f"Solo {prefix}-{i}", "release_date": f"2026-{(i % 12) + 1:02d}-15",
+                    "popularity": 90 - i, "adult": False,
+                })
+            cast.append({
+                "id": 4242, "media_type": "movie", "title": "Old Shared Film",
+                "release_date": "1988-01-01", "popularity": 1, "adult": False,
+            })
+            cast.append({
+                "id": 1396, "media_type": "tv", "name": "Old Shared Show",
+                "first_air_date": "1989-01-01", "popularity": 1, "adult": False,
+            })
+            return cast
 
         def tmdb_get(url, params=None, headers=None, timeout=None):
             tmdb_hits.append((url, dict(params or {})))
@@ -4802,6 +4822,8 @@ def discovery_tests():
                              "poster_path": "/sh.jpg", "popularity": 80, "adult": False},
                             {"id": 9002, "media_type": "movie", "title": "Upcoming Hanks", "release_date": "2026-12-30",
                              "poster_path": "/uh.jpg", "popularity": 20, "adult": False},
+                            {"id": 9003, "media_type": "movie", "title": "Far Future Hanks", "release_date": "2028-06-01",
+                             "poster_path": "/ff.jpg", "popularity": 10, "adult": False},
                         ],
                         "crew": [],
                     },
@@ -4820,8 +4842,21 @@ def discovery_tests():
                         "crew": [],
                     },
                 })
-            if url.endswith("/tv/1396/external_ids"):
-                return Resp(body={"tvdb_id": 81189})
+            if "/person/7001" in url:
+                return Resp(body={
+                    "id": 7001, "name": "Deep Cast A", "biography": "", "birthday": "",
+                    "place_of_birth": "", "combined_credits": {"cast": many_credits(7), "crew": []},
+                })
+            if "/person/7002" in url:
+                return Resp(body={
+                    "id": 7002, "name": "Deep Cast B", "biography": "", "birthday": "",
+                    "place_of_birth": "", "combined_credits": {"cast": many_credits(8), "crew": []},
+                })
+            if "/external_ids" in url:
+                ext_hits.append(url)
+                if url.endswith("/tv/1396/external_ids"):
+                    return Resp(body={"tvdb_id": 81189})
+                return Resp(body={"tvdb_id": 1})
             raise AssertionError("unexpected TMDB " + url)
 
         def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
@@ -4893,11 +4928,50 @@ def discovery_tests():
             sy.__dict__.pop("_person_cache", None)
             sy.__dict__.pop("_collection_cache", None)
             sy.__dict__.pop("_upcoming_cache", None)
+            sy.__dict__.pop("_discovery_person_cache", None)
 
-            code, followed = call("/api/tv/watchlist/follows", {"name": "Tom Hanks"}, token="tok-ada")
+            code, body = call("/api/tv/watchlist/follows", {"person_id": False, "name": "X"}, token="tok-ada")
+            assert code == 400, (code, body)
+            code, body = call("/api/tv/watchlist/follows", {"person_id": True, "name": "X"}, token="tok-ada")
+            assert code == 400, (code, body)
+            code, body = call("/api/tv/watchlist/follows",
+                              {"person_id": 31, "name": "Tom Hanks", "year": False}, token="tok-ada")
+            assert code == 400, (code, body)
+            code, body = call("/api/tv/watchlist/follows",
+                              {"person_id": 31, "name": "Tom Hanks", "thumb": "javascript:alert(1)"},
+                              token="tok-ada")
+            assert code == 400, (code, body)
+            code, body = call("/api/tv/watchlist/follows",
+                              {"person_id": 31, "name": "Tom Hanks", "thumb": "ftp://img/hanks.jpg"},
+                              token="tok-ada")
+            assert code == 400, (code, body)
+
+            code, followed = call("/api/tv/watchlist/follows",
+                                  {"name": "Tom Hanks", "thumb": "https://img/hanks.jpg"}, token="tok-ada")
             assert code == 200 and followed["item"]["person_id"] == 31, followed
+            assert followed["item"]["thumb"] == "https://img/hanks.jpg", followed
+            known_row = sy.state.db.execute(
+                "SELECT known_credits FROM followed_people WHERE person_id=31").fetchone()
+            known_keys = json.loads(known_row[0] or "[]")
+            assert "movie:13" in known_keys and "movie:9003" not in known_keys, known_keys
+            code, again = call("/api/tv/watchlist/follows",
+                               {"person_id": 31, "name": "Thomas Hanks"}, token="tok-ada")
+            assert code == 200 and again["item"]["name"] == "Thomas Hanks", again
+            assert again["item"]["thumb"] == "https://img/hanks.jpg", again
+            kept = json.loads(sy.state.db.execute(
+                "SELECT known_credits FROM followed_people WHERE person_id=31").fetchone()[0] or "[]")
+            assert kept == known_keys, (kept, known_keys)
+            sy.state.db.execute("UPDATE followed_people SET known_credits=? WHERE person_id=31", ("",))
+            sy.state.db.commit()
+            code, filled = call("/api/tv/watchlist/follows",
+                                {"person_id": 31, "name": "Tom Hanks"}, token="tok-ada")
+            assert code == 200, filled
+            refilled = json.loads(sy.state.db.execute(
+                "SELECT known_credits FROM followed_people WHERE person_id=31").fetchone()[0] or "[]")
+            assert "movie:13" in refilled and "movie:9003" not in refilled, refilled
             code, listed = call("/api/tv/watchlist/follows", token="tok-ada")
             assert any(x["person_id"] == 31 for x in listed["items"]), listed
+            assert any(x["thumb"] == "https://img/hanks.jpg" for x in listed["items"]), listed
 
             # Shared filmography intersection and validation.
             code, shared = call("/api/tv/person/shared?q_a=Tom%20Hanks&q_b=Meg%20Ryan")
@@ -4910,6 +4984,15 @@ def discovery_tests():
             assert code == 400, (code, same)
             code, nobody = call("/api/tv/person/shared?q_a=Nobody%20Real&q_b=Meg%20Ryan")
             assert code == 400, (code, nobody)
+            sy.__dict__.pop("_discovery_person_cache", None)
+            ext_hits.clear()
+            tmdb_hits.clear()
+            code, deep = call("/api/tv/person/shared?tmdb_a=7001&tmdb_b=7002")
+            assert code == 200 and deep["ok"], deep
+            deep_titles = [x["title"] for x in deep["shared"]]
+            assert "Old Shared Film" in deep_titles and "Old Shared Show" in deep_titles, deep_titles
+            assert not ext_hits, ext_hits
+            assert not any("/external_ids" in url for url, _ in tmdb_hits), tmdb_hits
             saved = sy.settings._saved()
             saved["tmdb_api_key"] = ""
             sy.state.set("settings", json.dumps(saved))
@@ -4945,6 +5028,15 @@ def discovery_tests():
             assert code == 200 and alias.get("ok") is True, alias
             airs = [x.get("air") or "" for x in cal["items"]]
             assert airs == sorted(airs), airs
+            sy.__dict__.pop("_discovery_person_cache", None)
+            tmdb_hits.clear()
+            first_cal = discovery.calendar(sy, 30, "srv-home:user-ada")
+            person_hits = [url for url, _ in tmdb_hits if "/person/31" in url]
+            assert person_hits, tmdb_hits
+            tmdb_hits.clear()
+            second_cal = discovery.calendar(sy, 30, "srv-home:user-ada")
+            assert second_cal["items"] == first_cal["items"], (second_cal, first_cal)
+            assert not [url for url, _ in tmdb_hits if "/person/31" in url], tmdb_hits
 
             # New followed credits notify once, never write to Arr.
             notes = []
@@ -4971,6 +5063,57 @@ def discovery_tests():
             sy.state.db.commit()
             muted = discovery.check_followed_releases(sy, now=int(time.time()) + 20 * 3600)
             assert muted["notified"] == 0, muted
+
+            sy.settings.update({"notify_discovery": True})
+            sy.__dict__.pop("_discovery_person_cache", None)
+            sy.state.db.execute(
+                "UPDATE followed_people SET known_credits=?, last_checked_at=0 WHERE person_id=31",
+                (json.dumps(["movie:13", "movie:9001", "movie:9002"]),))
+            sy.state.db.commit()
+            notes.clear()
+            future_now = int(time.time())
+            held = discovery.check_followed_releases(sy, now=future_now)
+            held_known = json.loads(sy.state.db.execute(
+                "SELECT known_credits FROM followed_people WHERE person_id=31").fetchone()[0] or "[]")
+            assert "movie:9003" not in held_known, held_known
+            assert not any(n[3] == "person:31:movie:9003" for n in notes), notes
+            enter = int(datetime(2028, 5, 1, tzinfo=timezone.utc).timestamp())
+            notes.clear()
+            entered = discovery.check_followed_releases(sy, now=enter)
+            assert entered["notified"] >= 1, entered
+            assert any(n[0] == "discovery" and n[3] == "person:31:movie:9003" for n in notes), notes
+
+            secret = "v3key"
+            logged = []
+            orig_debug = discovery.log.debug
+
+            def capture(msg, *args):
+                logged.append(msg % args if args else str(msg))
+
+            discovery.log.debug = capture
+            orig_collection = sy.tv_collection
+            orig_tmdb = sy._tmdb
+
+            def boom_collection(tmdb):
+                raise RuntimeError("franchise failed api_key=" + secret)
+
+            def boom_tmdb(key, path, **params):
+                raise RuntimeError("https://api.themoviedb.org/3" + path + "?api_key=" + secret)
+
+            try:
+                sy.tv_collection = boom_collection
+                discovery.list_franchises(sy, "srv-home:user-ada")
+                sy._tmdb = boom_tmdb
+                sy.__dict__.pop("_discovery_person_cache", None)
+                discovery.calendar(sy, 30, "srv-home:user-ada")
+                discovery._seed_credits(sy, 31, "Tom Hanks")
+            finally:
+                discovery.log.debug = orig_debug
+                sy.tv_collection = orig_collection
+                sy._tmdb = orig_tmdb
+            blob = "\n".join(logged)
+            assert logged, "expected discovery debug logs"
+            assert secret not in blob, blob
 
             ui = ui_source()
             assert 'id="page-discovery"' in ui and 'name="notify_discovery"' in ui

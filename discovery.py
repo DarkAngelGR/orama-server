@@ -21,6 +21,9 @@ NAME_MAX = 120
 THUMB_MAX = 400
 ID_MAX = 2147483647
 RECENT_DAYS = 90
+ANNOUNCE_DAYS = 365
+DISCOVERY_PERSON_TTL = 15 * 60
+DISCOVERY_PERSON_CACHE_MAX = 200
 
 
 class DiscoveryError(Exception):
@@ -63,14 +66,17 @@ def _clean_thumb(thumb):
         return ""
     if any(ord(c) < 32 or ord(c) == 127 for c in text):
         raise DiscoveryError(400, "bad thumb")
+    lower = text.lower()
+    if not (lower.startswith("http://") or lower.startswith("https://")):
+        raise DiscoveryError(400, "bad thumb")
     return text
 
 
 def _positive_id(value, label="person_id"):
-    if value in (None, "", 0, "0"):
-        return 0
     if isinstance(value, bool):
         raise DiscoveryError(400, "bad " + label)
+    if value in (None, "", 0, "0"):
+        return 0
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -81,10 +87,10 @@ def _positive_id(value, label="person_id"):
 
 
 def _year(value):
-    if value in (None, "", 0, "0"):
-        return 0
     if isinstance(value, bool):
         raise DiscoveryError(400, "bad year")
+    if value in (None, "", 0, "0"):
+        return 0
     try:
         n = int(value)
     except (TypeError, ValueError):
@@ -152,23 +158,157 @@ def _cfg(syncer):
     return app.Config(syncer.settings.all())
 
 
+def _safe_err(syncer, e):
+    secrets = syncer.all_secrets() if syncer is not None else None
+    return _app().safe_err(e, secrets)
+
+
+def _discovery_cache_get(syncer, cache_key):
+    lock = getattr(syncer, "cache_lock", None)
+    cache = syncer.__dict__.setdefault("_discovery_person_cache", {})
+    now = time.time()
+    if lock:
+        with lock:
+            hit = cache.get(cache_key)
+            if hit and now - hit[0] < DISCOVERY_PERSON_TTL:
+                return hit[1]
+        return None
+    hit = cache.get(cache_key)
+    if hit and now - hit[0] < DISCOVERY_PERSON_TTL:
+        return hit[1]
+    return None
+
+
+def _discovery_cache_put(syncer, cache_key, result, pid=0):
+    lock = getattr(syncer, "cache_lock", None)
+    cache = syncer.__dict__.setdefault("_discovery_person_cache", {})
+    now = time.time()
+
+    def store():
+        for k in [k for k, (at, _) in list(cache.items()) if now - at >= DISCOVERY_PERSON_TTL]:
+            cache.pop(k, None)
+        cache[cache_key] = (now, result)
+        if pid:
+            cache[("id", int(pid))] = (now, result)
+        extra = len(cache) - DISCOVERY_PERSON_CACHE_MAX
+        if extra > 0:
+            for k in sorted(cache, key=lambda k: cache[k][0])[:extra]:
+                cache.pop(k, None)
+
+    if lock:
+        with lock:
+            store()
+    else:
+        store()
+
+
+def _tmdb_person_credits(syncer, tmdb=0, name="", title="", year=0):
+    """Full TMDB combined_credits without the 40-credit cap or TVDB lookups."""
+    cfg = _cfg(syncer)
+    key = cfg.tmdb_key
+    if not key:
+        raise LookupError("TMDB isn't set up")
+    year = int(year) if year else 0
+    tmdb = int(tmdb) if tmdb else 0
+    cache_key = ("id", tmdb) if tmdb else ("name", (name or "").lower(), (title or "").lower(), year)
+    hit = _discovery_cache_get(syncer, cache_key)
+    if hit is not None:
+        return hit
+    pid = tmdb
+    if not pid:
+        pick = syncer._pick_person(key, name, title, year) if name else None
+        pid = int(pick["id"]) if pick and pick.get("id") else 0
+        if not pid:
+            result = {"name": name, "biography": "", "birthday": "", "deathday": "",
+                      "birthplace": "", "tmdb": 0, "credits": []}
+            _discovery_cache_put(syncer, cache_key, result)
+            return result
+    try:
+        raw = syncer._tmdb(key, "/person/" + str(pid), append_to_response="combined_credits")
+    except requests.HTTPError as e:
+        resp = getattr(e, "response", None)
+        if tmdb and name and resp is not None and getattr(resp, "status_code", 0) == 404:
+            return _tmdb_person_credits(syncer, 0, name, title, year)
+        raise
+    if not isinstance(raw, dict):
+        raw = {}
+    credits = raw.get("combined_credits") if isinstance(raw.get("combined_credits"), dict) else {}
+    rows, seen = [], set()
+    app = _app()
+    for group in (credits.get("cast") or [], credits.get("crew") or []):
+        for x in app.dicts(group):
+            media = x.get("media_type")
+            if media not in ("movie", "tv") or x.get("adult"):
+                continue
+            cid = x.get("id")
+            if not cid:
+                continue
+            kind = "movie" if media == "movie" else "show"
+            mark = kind + ":" + str(cid)
+            if mark in seen:
+                continue
+            seen.add(mark)
+            date = (x.get("release_date") if media == "movie" else x.get("first_air_date")) or ""
+            credit_year = int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+            rows.append({
+                "kind": kind,
+                "title": (x.get("title") if kind == "movie" else x.get("name")) or "?",
+                "year": credit_year,
+                "tmdb": int(cid),
+                "poster": syncer.TMDB_IMG + "w342" + x["poster_path"] if x.get("poster_path") else "",
+                "popularity": float(x.get("popularity") or 0),
+                "overview": x.get("overview") or "",
+                "air": _parse_air(date),
+            })
+    rows.sort(key=lambda r: (r.get("air") or "", r.get("popularity") or 0), reverse=True)
+    result = {
+        "name": raw.get("name") or name,
+        "biography": raw.get("biography") or "",
+        "birthday": (raw.get("birthday") or "")[:10],
+        "deathday": (raw.get("deathday") or "")[:10],
+        "birthplace": raw.get("place_of_birth") or "",
+        "tmdb": pid,
+        "credits": rows,
+    }
+    _discovery_cache_put(syncer, cache_key, result, pid)
+    return result
+
+
+def _credit_far_future(credit, now):
+    date = str(credit.get("air") or "")[:10]
+    if date:
+        try:
+            ts = datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp()
+        except Exception:
+            ts = 0
+        return bool(ts and ts > now + ANNOUNCE_DAYS * 86400)
+    year = credit.get("year") or 0
+    if year:
+        return int(year) > time.gmtime(now).tm_year + 1
+    return False
+
+
+def _remember_keys(credits, now):
+    keys = []
+    for credit in credits or []:
+        if not isinstance(credit, dict):
+            continue
+        kind, tmdb = credit.get("kind"), credit.get("tmdb")
+        if kind in ("movie", "show") and tmdb and not _credit_far_future(credit, now):
+            keys.append(_credit_key(kind, tmdb))
+    return keys
+
+
 def _seed_credits(syncer, person_id, name=""):
     cfg = _cfg(syncer)
     if not cfg.tmdb_key or not person_id:
         return []
     try:
-        person = syncer.tv_person(person_id, name)
+        person = _tmdb_person_credits(syncer, person_id, name)
     except Exception as e:
-        log.debug("Follow credit seed skipped: %s", e)
+        log.debug("Follow credit seed skipped: %s", _safe_err(syncer, e))
         return []
-    keys = []
-    for credit in person.get("credits") or []:
-        if not isinstance(credit, dict):
-            continue
-        kind, tmdb = credit.get("kind"), credit.get("tmdb")
-        if kind in ("movie", "show") and tmdb:
-            keys.append(_credit_key(kind, tmdb))
-    return keys
+    return _remember_keys(person.get("credits") or [], _now())
 
 
 def follow_person(syncer, profile_id, body):
@@ -207,13 +347,15 @@ def follow_person(syncer, profile_id, body):
             (profile_id, person_id),
         ).fetchone()
         if existing:
+            name = name or existing[0] or ""
+            thumb = thumb or existing[1] or ""
             keep_known = existing[2] if existing[2] else _dump_known(known)
             syncer.state.db.execute(
-                "UPDATE followed_people SET name=?, thumb=? WHERE profile=? AND person_id=?",
-                (name or existing[0], thumb or existing[1] or "", profile_id, person_id),
+                "UPDATE followed_people SET name=?, thumb=?, known_credits=? "
+                "WHERE profile=? AND person_id=?",
+                (name, thumb, keep_known, profile_id, person_id),
             )
             added_at = existing[3]
-            last_checked = 0
             row = syncer.state.db.execute(
                 "SELECT last_checked_at FROM followed_people WHERE profile=? AND person_id=?",
                 (profile_id, person_id),
@@ -226,7 +368,6 @@ def follow_person(syncer, profile_id, body):
                 (profile_id, person_id, name, thumb, _dump_known(known), now, 0),
             )
             added_at, last_checked = now, 0
-            keep_known = _dump_known(known)
     return {
         "ok": True,
         "item": {
@@ -311,8 +452,8 @@ def shared_filmography(syncer, qs):
         raise LookupError("TMDB isn't set up")
     a = _person_query(qs, "a")
     b = _person_query(qs, "b")
-    person_a = syncer.tv_person(*a)
-    person_b = syncer.tv_person(*b)
+    person_a = _tmdb_person_credits(syncer, *a)
+    person_b = _tmdb_person_credits(syncer, *b)
     if not person_a.get("tmdb") or not person_b.get("tmdb"):
         raise DiscoveryError(400, "person missing")
     if int(person_a["tmdb"]) == int(person_b["tmdb"]):
@@ -406,7 +547,7 @@ def list_franchises(syncer, profile_id):
         try:
             raw = syncer.tv_collection(tmdb)
         except Exception as e:
-            log.debug("Franchise lookup skipped for %s: %s", tmdb, e)
+            log.debug("Franchise lookup skipped for %s: %s", tmdb, _safe_err(syncer, e))
             continue
         enhanced = enhance_collection(raw) if raw.get("owned_count") is None else raw
         coll = enhanced.get("collection") if isinstance(enhanced, dict) else None
@@ -476,7 +617,7 @@ def _sonarr_episodes(syncer, days):
     try:
         eps = arr.get("/calendar", start=start, end=end, includeSeries="true", unmonitored="false")
     except Exception as e:
-        log.debug("Sonarr calendar skipped: %s", e)
+        log.debug("Sonarr calendar skipped: %s", _safe_err(syncer, e))
         return []
     items = []
     for e in app.dicts(eps):
@@ -512,7 +653,7 @@ def _radarr_movies(syncer, days):
     try:
         movies = arr.get("/calendar", start=start, end=end, unmonitored="false")
     except Exception as e:
-        log.debug("Radarr calendar skipped: %s", e)
+        log.debug("Radarr calendar skipped: %s", _safe_err(syncer, e))
         return []
     start_ts = time.time() - 6 * 3600
     end_ts = time.time() + days * 86400
@@ -572,7 +713,7 @@ def _followed_upcoming(syncer, days, profile_id):
         try:
             credits = _dated_credits(syncer, int(person_id))
         except Exception as e:
-            log.debug("Followed calendar skipped for %s: %s", person_id, e)
+            log.debug("Followed calendar skipped for %s: %s", person_id, _safe_err(syncer, e))
             continue
         for credit in credits:
             air = credit.get("air") or ""
@@ -603,37 +744,8 @@ def _dated_credits(syncer, person_id):
     cfg = _cfg(syncer)
     if not cfg.tmdb_key or not person_id:
         return []
-    raw = syncer._tmdb(cfg.tmdb_key, "/person/" + str(person_id), append_to_response="combined_credits")
-    if not isinstance(raw, dict):
-        return []
-    credits = raw.get("combined_credits") if isinstance(raw.get("combined_credits"), dict) else {}
-    rows, seen = [], set()
-    app = _app()
-    for group in (credits.get("cast") or [], credits.get("crew") or []):
-        for x in app.dicts(group):
-            media = x.get("media_type")
-            if media not in ("movie", "tv") or x.get("adult"):
-                continue
-            cid = x.get("id")
-            if not cid:
-                continue
-            kind = "movie" if media == "movie" else "show"
-            mark = kind + ":" + str(cid)
-            if mark in seen:
-                continue
-            seen.add(mark)
-            date = (x.get("release_date") if media == "movie" else x.get("first_air_date")) or ""
-            year = int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
-            rows.append({
-                "kind": kind,
-                "title": (x.get("title") if kind == "movie" else x.get("name")) or "?",
-                "year": year,
-                "tmdb": int(cid),
-                "poster": syncer.TMDB_IMG + "w342" + x["poster_path"] if x.get("poster_path") else "",
-                "overview": x.get("overview") or "",
-                "air": _parse_air(date),
-            })
-    return rows
+    person = _tmdb_person_credits(syncer, person_id)
+    return list(person.get("credits") or [])
 
 
 def calendar(syncer, days=30, profile_id=None):
@@ -643,7 +755,7 @@ def calendar(syncer, days=30, profile_id=None):
         try:
             items += _followed_upcoming(syncer, days, profile_id)
         except Exception as e:
-            log.debug("Followed calendar merge skipped: %s", e)
+            log.debug("Followed calendar merge skipped: %s", _safe_err(syncer, e))
     items.sort(key=lambda x: x.get("air") or "")
     return {"ok": True, "items": items, "days": days}
 
@@ -657,7 +769,7 @@ def _credit_recent(credit, now):
             ts = datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp()
         except Exception:
             ts = 0
-        if ts and (now - RECENT_DAYS * 86400) <= ts <= (now + 365 * 86400):
+        if ts and (now - RECENT_DAYS * 86400) <= ts <= (now + ANNOUNCE_DAYS * 86400):
             return True
         return False
     return bool(year and int(year) >= current_year - 1)
@@ -686,9 +798,9 @@ def check_followed_releases(syncer, now=None):
             try:
                 credits = _dated_credits(syncer, person_id)
             except Exception as e:
-                log.debug("Followed release check failed for %s: %s", person_id, e)
+                log.debug("Followed release check failed for %s: %s", person_id, _safe_err(syncer, e))
                 continue
-            keys = [_credit_key(c["kind"], c["tmdb"]) for c in credits]
+            keys = _remember_keys(credits, now)
             seen_people[person_id] = (credits, keys)
         known = set(_parse_known(known_raw))
         fresh = []
