@@ -188,7 +188,7 @@ def _is_restricted(policy):
     # restriction lists before showing an unfiltered external catalog.
     if (policy.get("IsDisabled") is not False or policy.get("EnableAllFolders") is not True
             or policy.get("MaxParentalRating") is not None
-            or policy.get("EnableMediaPlayback", True) is not True):
+            or policy.get("EnableMediaPlayback") is not True):
         return True
     return any(policy.get(key) != [] for key in
                ("AllowedTags", "BlockedTags", "BlockUnratedItems", "BlockedMediaFolders"))

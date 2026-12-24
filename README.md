@@ -96,7 +96,8 @@ page requires a fresh sign-in.
 - **Request** explicitly asks the corresponding service for the title.
   Leave dry run enabled to preview the request without adding it. A real
   Jellyfin request puts the title on **Cleanup → Keep** because Plex watch
-  history cannot report Jellyfin viewing. An administrator can remove it.
+  history cannot report Jellyfin viewing. Keep is set before sending the
+  request and remains on a timeout or failed add. An administrator can remove it.
 - **Export JSON** downloads this list. **Restore JSON** adds missing entries
   to the signed-in profile and keeps the existing ones. Neither action runs
   a request. Back up the entire data volume separately for settings, Plex

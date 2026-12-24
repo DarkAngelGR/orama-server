@@ -3700,7 +3700,7 @@ def native_watchlist_tests():
     import sqlite3
     from http.server import BaseHTTPRequestHandler
 
-    OPEN_POLICY = {"IsDisabled": False, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": [],
+    OPEN_POLICY = {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": [],
                    "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []}
     jf_users = {
         "ada": {"password": "pw-ada-secret", "token": "tok-ada-secret",
@@ -3901,7 +3901,8 @@ def native_watchlist_tests():
                 assert code == 403, (user, path, code, body)
                 assert "WWW-Authenticate" not in hdrs
 
-        for unsafe in ({"IsDisabled": False}, {**OPEN_POLICY, "AllowedTags": ["Kids"]},
+        for unsafe in ({k: v for k, v in OPEN_POLICY.items() if k != "EnableMediaPlayback"},
+                       {"IsDisabled": False}, {**OPEN_POLICY, "AllowedTags": ["Kids"]},
                        {**OPEN_POLICY, "BlockedMediaFolders": ["films"]}):
             token_user["tok-ada-secret"]["Policy"] = unsafe
             code, _, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 27205}, token=token)
@@ -3923,6 +3924,11 @@ def native_watchlist_tests():
         s.settings.update({"dry_run": False})
 
         assert ("radarr", 27205, -1) not in s.state.cleanup_keeps()
+        # A failed Keep write must abort before Arr receives a request.
+        with patch.object(s.state, "cleanup_keep", side_effect=sqlite3.OperationalError("disk full")):
+            code, result, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 18382}, token=token)
+            assert code == 503 and not s.state.is_handled("radarr", 18382)
+            assert not [c for c in calls if c[0] == "POST" and str(c[1]).endswith("/movie")]
         code, result, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 18382}, token=token)
         assert code == 200 and result["status"] == "added", result
         assert ("radarr", 18382, -1) in s.state.cleanup_keeps()

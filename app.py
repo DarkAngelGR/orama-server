@@ -3116,17 +3116,7 @@ class Syncer:
             self._person_cache_put(cache, cache_key, result, pid)
         return result
 
-    def jellyfin_request(self, kind, ext_id, user):
-        # Plex viewing history cannot tell us when a Jellyfin viewer is
-        # finished. Use the existing, visible Keep list until an admin opts out.
-        with self.tv_write_lock:
-            cfg = Config(self.settings.all())
-            result = self.tv_request(kind, ext_id, user, cfg=cfg)
-            if not cfg.dry_run and result.get("status") in ("added", "already-there"):
-                self.state.cleanup_keep("radarr" if kind == "movie" else "sonarr", ext_id)
-            return result
-
-    def tv_request(self, kind, ext_id, user="", *, cfg=None, arr=None, root=None):
+    def tv_request(self, kind, ext_id, user="", *, cfg=None, arr=None, root=None, jellyfin=False):
         """Add a movie to Radarr or a show to Sonarr, the way a watchlist add
         would (same profiles, folders, anime handling and search)."""
         with self.tv_write_lock:
@@ -3140,6 +3130,8 @@ class Syncer:
             service = svc.lower()
             users = {user} if user else {"tv"}
             if arr.find(ext_id):
+                if jellyfin and not cfg.dry_run:
+                    self.state.cleanup_keep(service, ext_id)
                 return {"ok": True, "status": "already-there", "service": svc}
             who = ", ".join(sorted(users))
             if kind == "movie":
@@ -3168,6 +3160,11 @@ class Syncer:
                     return {"ok": True, "status": "dry-run", "service": svc}
                 body, anime = self._sonarr_body(arr, cfg, self._sonarr_ctx(arr, cfg), found, users)
                 title = found.get("title") or "?"
+            # Plex activity cannot tell us when a Jellyfin viewer is finished.
+            # Commit Keep before submitting the request. Even if the remote
+            # add times out, it may have succeeded. Leave Keep for the admin.
+            if jellyfin:
+                self.state.cleanup_keep(service, ext_id)
             try:
                 arr.post("/movie" if kind == "movie" else "/series", body, retries=0 if auto else 4)
             except ArrError as e:
@@ -5037,7 +5034,9 @@ def make_handler(syncer, ui_password):
             # Tag the Arr add with the verified Jellyfin name; the list itself stays keyed by id.
             user = re.sub(r"[^\w .@-]", "", profile.get("name") or "")[:40].strip()
             try:
-                return self._send(200, syncer.jellyfin_request(kind, ext_id, user))
+                return self._send(200, syncer.tv_request(kind, ext_id, user, jellyfin=True))
+            except sqlite3.Error:
+                return self._send(503, {"error": "Could not record this request. Check server storage."})
             except LookupError as e:
                 return self._send(409, {"error": str(e)})
             except (requests.RequestException, ArrError, RuntimeError) as e:
