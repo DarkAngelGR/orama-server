@@ -12,6 +12,7 @@
   <a href="#overview" data-page="overview"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 11.2 12 4l8 7.2V20H4z"/><path fill="none" stroke="currentColor" stroke-width="2" d="M10 20v-6h4v6"/></svg><span>Overview</span></a>
   <a href="#requests" data-page="requests"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="M6.5 3.5h11a1 1 0 0 1 1 1V21l-6.5-4-6.5 4V4.5a1 1 0 0 1 1-1z"/></svg><span>Requests</span></a>
   <a href="#watchlist" data-page="watchlist"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" d="M7 4.5h10a1.5 1.5 0 0 1 1.5 1.5v14L12 16.2 5.5 20V6A1.5 1.5 0 0 1 7 4.5z"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M9 9.5h6M9 12.5h4"/></svg><span>Watchlist</span></a>
+  <a href="#discovery" data-page="discovery"><svg viewBox="0 0 24 24"><circle fill="none" stroke="currentColor" stroke-width="2.2" cx="11" cy="11" r="6.5"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M16 16.5 20.5 21"/></svg><span>Discovery</span></a>
   <a href="#people" data-page="people"><svg viewBox="0 0 24 24"><circle fill="none" stroke="currentColor" stroke-width="2.2" cx="8.5" cy="8.5" r="3.2"/><circle fill="none" stroke="currentColor" stroke-width="2.2" cx="16.5" cy="9.5" r="2.6"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M2.8 19.5a5.8 5.8 0 0 1 11.4 0M14.6 15a4.6 4.6 0 0 1 6.6 4.5"/></svg><span>People</span></a>
   <a href="#updates" data-page="updates"><svg viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="M12 4v11M7 10.5l5 5 5-5M5 19.5h14"/></svg><span>Updates</span></a>
   <a href="#tv" data-page="tv"><svg viewBox="0 0 24 24"><rect fill="none" stroke="currentColor" stroke-width="2.2" x="3" y="6" width="18" height="13" rx="2.5"/><path fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" d="M8.5 2.5L12 6l3.5-3.5"/></svg><span>TV</span></a>
@@ -120,6 +121,51 @@
         <div id="wlList" class="list"><span class="muted small">Nothing saved yet.</span></div>
       </section>
     </div>
+  </section>
+
+  <section id="page-discovery" class="page hidden">
+    <p class="eyebrow">Discovery</p>
+    <h1>Discovery</h1>
+    <p class="lead">Follow actors and directors, compare shared credits, finish a franchise, and see the next 30 days of releases. Following a person never adds titles to Sonarr or Radarr.</p>
+    <div id="discGate" class="card"><span class="muted small">Sign in on the Watchlist page to follow people and check franchises.</span></div>
+    <section class="card" id="discFollowCard">
+      <h2>Followed people</h2>
+      <form id="discFollowForm" class="toolbar" autocomplete="off">
+        <label for="discFollowName">Name</label>
+        <input id="discFollowName" type="text" maxlength="120" placeholder="Actor or director">
+        <button id="discFollowBtn" class="primary" type="submit">Follow</button>
+      </form>
+      <div id="discFollowMsg" class="small muted" role="status"></div>
+      <div id="discFollowList" class="list"><span class="muted small">Nobody followed yet.</span></div>
+    </section>
+    <section class="card" id="discSharedCard">
+      <h2>Shared filmography</h2>
+      <form id="discSharedForm" class="toolbar" autocomplete="off">
+        <label for="discPersonA">Person A</label>
+        <input id="discPersonA" type="text" maxlength="120" placeholder="First actor or director">
+        <label for="discPersonB">Person B</label>
+        <input id="discPersonB" type="text" maxlength="120" placeholder="Second actor or director">
+        <button id="discSharedBtn" class="primary" type="submit">Compare</button>
+      </form>
+      <div id="discSharedMsg" class="small muted" role="status"></div>
+      <div id="discSharedList" class="list"><span class="muted small">Compare two people to list titles they share.</span></div>
+    </section>
+    <section class="card" id="discFranchiseCard">
+      <h2>Franchise completion</h2>
+      <div class="hero-row tight">
+        <button id="discFranchiseBtn" class="primary" type="button">Refresh franchises</button>
+      </div>
+      <div id="discFranchiseMsg" class="small muted" role="status"></div>
+      <div id="discFranchiseList" class="list"><span class="muted small">Saved movies from this profile are checked for missing collection parts.</span></div>
+    </section>
+    <section class="card" id="discCalendarCard">
+      <h2>Release calendar</h2>
+      <div class="hero-row tight">
+        <button id="discCalendarBtn" class="ghost" type="button">Refresh calendar</button>
+      </div>
+      <div id="discCalendarMsg" class="small muted" role="status"></div>
+      <div id="discCalendarList" class="list"><span class="muted small">Upcoming episodes and movie dates for the next 30 days.</span></div>
+    </section>
   </section>
 
   <section id="page-people" class="page hidden">
@@ -290,6 +336,7 @@
           <label><input type="checkbox" name="notify_failed"> Failed</label>
           <label><input type="checkbox" name="notify_cleanup"> Cleanup</label>
           <label><input type="checkbox" name="notify_ready"> Notify Ready</label>
+          <label><input type="checkbox" name="notify_discovery"> Notify Discovery</label>
         </div></div>
       </fieldset>
       <fieldset id="updater-settings">

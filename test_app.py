@@ -3,6 +3,7 @@ import urllib.parse
 import requests
 import app
 import watchlist
+import discovery
 
 def ui_source():
     chunks = []
@@ -2518,6 +2519,8 @@ def notify_tests():
     assert head == "Failed: Nope" and body == "Download stalled"
     head, body = app.notification_text("ready", "Inception", 2010, detail="2160p HDR · Dolby Atmos · Greek subtitles available")
     assert head == "Ready: Inception (2010)" and "Greek subtitles available" in body
+    head, body = app.notification_text("discovery", "New Film", 2026, who="Tom Hanks")
+    assert head == "New from Tom Hanks: New Film (2026)"
     one = app.group_imports([{
         "eventType": "downloadFolderImported", "seriesId": 1,
         "series": {"title": "Breaking Bad", "year": 2008, "tvdbId": 81189},
@@ -2738,6 +2741,7 @@ def notify_tests():
 
     page = urllib.request.urlopen(base + "/").read().decode()
     assert 'name="ntfy_url"' in page and 'name="discord_webhook"' in page and 'name="notify_downloaded"' in page
+    assert 'name="notify_discovery"' in page
 
     class Ok:
         status_code = 200
@@ -4170,8 +4174,8 @@ def native_watchlist_tests():
         assert "localStorage" not in ui and "sessionStorage" not in ui
         with open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8") as f:
             copied = f.read()
-        assert "watchlist.py" in copied and "ready.py" in copied
-        assert app.VERSION == "3.1.0-alpha.1"
+        assert "watchlist.py" in copied and "ready.py" in copied and "discovery.py" in copied
+        assert app.VERSION == "3.2.0-alpha.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -4706,6 +4710,287 @@ def ready_server_tests():
 
 
 ready_server_tests()
+
+def discovery_tests():
+    import base64 as b64
+    import logging
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest.mock import patch
+
+    OPEN_POLICY = {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True, "MaxParentalRating": None,
+                   "BlockedTags": [], "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []}
+    users = {
+        "tok-ada": {"Id": "user-ada", "ServerId": "srv-home", "Name": "Ada", "Policy": dict(OPEN_POLICY)},
+        "tok-kid": {"Id": "user-kid", "ServerId": "srv-home", "Name": "Kid",
+                    "Policy": {**OPEN_POLICY, "MaxParentalRating": 7}},
+    }
+
+    class Jellyfin(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            tok = self.headers.get("X-Emby-Token") or ""
+            user = users.get(tok)
+            if self.path.startswith("/Users/Me") and user:
+                raw = json.dumps(user).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    jf = ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin)
+    threading.Thread(target=jf.serve_forever, daemon=True).start()
+    prev_jf = os.environ.get("JELLYFIN_URL")
+    os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf.server_port}"
+
+    with tempfile.TemporaryDirectory() as td:
+        sy = app.Syncer(td)
+        pw = "disc-ui-secret"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(sy, pw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        basic = {"Authorization": "Basic " + b64.b64encode(("tv:" + pw).encode()).decode(),
+                 "Content-Type": "application/json"}
+
+        def call(path, body=None, token=None):
+            hdrs = dict(basic)
+            if token:
+                hdrs["X-Emby-Token"] = token
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, method="POST" if body is not None else "GET",
+                                         data=data, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except Exception:
+                    parsed = {"error": raw.decode() if raw else ""}
+                return e.code, parsed
+
+        tmdb_hits = []
+        arr_writes = []
+
+        def tmdb_get(url, params=None, headers=None, timeout=None):
+            tmdb_hits.append((url, dict(params or {})))
+            if url.endswith("/search/person"):
+                q = (params or {}).get("query")
+                if q == "Tom Hanks":
+                    return Resp(body={"results": [{"id": 31, "name": "Tom Hanks"}]})
+                if q == "Meg Ryan":
+                    return Resp(body={"results": [{"id": 5344, "name": "Meg Ryan"}]})
+                if q == "Nobody Real":
+                    return Resp(body={"results": []})
+                return Resp(body={"results": []})
+            if "/person/31" in url:
+                return Resp(body={
+                    "id": 31, "name": "Tom Hanks", "biography": "An actor.",
+                    "birthday": "1956-07-09", "place_of_birth": "Concord, California, USA",
+                    "combined_credits": {
+                        "cast": [
+                            {"id": 13, "media_type": "movie", "title": "Forrest Gump", "release_date": "1994-07-06",
+                             "poster_path": "/fg.jpg", "popularity": 50, "adult": False},
+                            {"id": 9001, "media_type": "movie", "title": "Shared Hit", "release_date": "2026-06-01",
+                             "poster_path": "/sh.jpg", "popularity": 80, "adult": False},
+                            {"id": 9002, "media_type": "movie", "title": "Upcoming Hanks", "release_date": "2026-12-30",
+                             "poster_path": "/uh.jpg", "popularity": 20, "adult": False},
+                        ],
+                        "crew": [],
+                    },
+                })
+            if "/person/5344" in url:
+                return Resp(body={
+                    "id": 5344, "name": "Meg Ryan", "biography": "An actor.",
+                    "birthday": "1961-11-19", "place_of_birth": "Fairfield, Connecticut, USA",
+                    "combined_credits": {
+                        "cast": [
+                            {"id": 9001, "media_type": "movie", "title": "Shared Hit", "release_date": "2026-06-01",
+                             "poster_path": "/sh.jpg", "popularity": 80, "adult": False},
+                            {"id": 858, "media_type": "movie", "title": "Sleepless in Seattle", "release_date": "1993-06-25",
+                             "poster_path": "/ss.jpg", "popularity": 30, "adult": False},
+                        ],
+                        "crew": [],
+                    },
+                })
+            if url.endswith("/tv/1396/external_ids"):
+                return Resp(body={"tvdb_id": 81189})
+            raise AssertionError("unexpected TMDB " + url)
+
+        def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
+            if method in ("POST", "PUT", "DELETE"):
+                arr_writes.append((method, url, json))
+            if url.endswith("/calendar") and ":8989" in url:
+                return Resp(body=[
+                    {"seasonNumber": 1, "episodeNumber": 1, "title": "Sooner", "airDateUtc": "2026-12-26T01:00:00Z",
+                     "hasFile": False, "series": {"title": "New Show", "year": 2026, "tvdbId": 1}},
+                ])
+            if url.endswith("/calendar") and ":7878" in url:
+                return Resp(body=[
+                    {"title": "Cinema Night", "year": 2026, "tmdbId": 555, "imdbId": "tt555",
+                     "overview": "Soon", "inCinemas": "2026-12-28T00:00:00Z",
+                     "digitalRelease": "2027-02-01T00:00:00Z", "hasFile": False, "monitored": True,
+                     "images": [{"coverType": "poster", "remoteUrl": "https://img/cn.jpg"}]},
+                ])
+            if "/movie" in url and "tmdbId" in (params or {}):
+                want = int(params["tmdbId"])
+                if want in (10, 11):
+                    return Resp(body=[{"tmdbId": want, "collection": {"tmdbId": 77, "title": "Saga"},
+                                       "hasFile": want == 10}])
+                return Resp(body=[])
+            if url.endswith("/collection"):
+                return Resp(body=[{"title": "Saga", "tmdbId": 77, "movies": [
+                    {"tmdbId": 10, "title": "One", "year": 2001, "releaseDate": "2001-12-19", "isExisting": True},
+                    {"tmdbId": 11, "title": "Two", "year": 2003, "releaseDate": "2003-05-15", "isExisting": False},
+                ]}])
+            if url.endswith("/movie") and params and "tmdbId" in params:
+                return Resp(body=[])
+            return Resp(body=[])
+
+        prev_get = requests.get
+        prev_req = requests.Session.request
+        requests.get = tmdb_get
+        app.requests.get = tmdb_get
+        requests.Session.request = arr_req
+        try:
+            # Restricted profiles cannot follow.
+            code, body = call("/api/tv/watchlist/follows", token="tok-kid")
+            assert code == 403, (code, body)
+            code, body = call("/api/tv/watchlist/follows", {"name": "Tom Hanks"}, token="tok-kid")
+            assert code == 403, (code, body)
+
+            # TMDB missing and no person_id -> 409. Invalid id -> 400.
+            sy.settings.update({"tmdb_api_key": ""})
+            code, body = call("/api/tv/watchlist/follows", {"name": "Tom Hanks"}, token="tok-ada")
+            assert code == 409, (code, body)
+            code, body = call("/api/tv/watchlist/follows", {"person_id": -3, "name": "X"}, token="tok-ada")
+            assert code == 400, (code, body)
+
+            # Follow by explicit id without TMDB, then list and unfollow by name.
+            code, body = call("/api/tv/watchlist/follows",
+                              {"person_id": 99, "name": "Local Star", "thumb": "https://img/star.jpg"},
+                              token="tok-ada")
+            assert code == 200 and body["ok"] and body["item"]["person_id"] == 99, body
+            code, listed = call("/api/tv/watchlist/follows", token="tok-ada")
+            assert code == 200 and listed["items"][0]["name"] == "Local Star", listed
+            code, gone = call("/api/tv/watchlist/follows/remove", {"name": "Local Star"}, token="tok-ada")
+            assert code == 200 and gone["removed"] is True, gone
+
+            sy.settings.update({
+                "tmdb_api_key": "v3key",
+                "sonarr_url": "http://localhost:8989", "sonarr_api_key": "k",
+                "radarr_url": "http://localhost:7878", "radarr_api_key": "k",
+                "ntfy_url": "https://ntfy.example/house",
+                "notify_discovery": True, "dry_run": True,
+            })
+            sy.__dict__.pop("_person_cache", None)
+            sy.__dict__.pop("_collection_cache", None)
+            sy.__dict__.pop("_upcoming_cache", None)
+
+            code, followed = call("/api/tv/watchlist/follows", {"name": "Tom Hanks"}, token="tok-ada")
+            assert code == 200 and followed["item"]["person_id"] == 31, followed
+            code, listed = call("/api/tv/watchlist/follows", token="tok-ada")
+            assert any(x["person_id"] == 31 for x in listed["items"]), listed
+
+            # Shared filmography intersection and validation.
+            code, shared = call("/api/tv/person/shared?q_a=Tom%20Hanks&q_b=Meg%20Ryan")
+            assert code == 200 and shared["ok"], shared
+            assert [p["name"] for p in shared["people"]] == ["Tom Hanks", "Meg Ryan"], shared
+            assert [x["title"] for x in shared["shared"]] == ["Shared Hit"], shared
+            code, missing = call("/api/tv/person/shared?q_a=Tom%20Hanks")
+            assert code == 400, (code, missing)
+            code, same = call("/api/tv/person/shared?tmdb_a=31&tmdb_b=31")
+            assert code == 400, (code, same)
+            code, nobody = call("/api/tv/person/shared?q_a=Nobody%20Real&q_b=Meg%20Ryan")
+            assert code == 400, (code, nobody)
+            saved = sy.settings._saved()
+            saved["tmdb_api_key"] = ""
+            sy.state.set("settings", json.dumps(saved))
+            sy.__dict__.pop("_person_cache", None)
+            code, no_tmdb = call("/api/tv/person/shared?tmdb_a=31&tmdb_b=5344")
+            assert code == 409, (code, no_tmdb)
+            sy.settings.update({"tmdb_api_key": "v3key"})
+            sy.__dict__.pop("_person_cache", None)
+
+            # Franchise completion counts from a saved watchlist movie.
+            watchlist.save_item(sy.state, "srv-home:user-ada",
+                                {"kind": "movie", "ext_id": 10, "title": "One", "year": 2001})
+            code, coll = call("/api/tv/collection?tmdb=10")
+            assert code == 200 and coll["owned_count"] == 1 and coll["total_count"] == 2, coll
+            assert coll["missing_count"] == 1 and coll["complete"] is False, coll
+            assert [m["title"] for m in coll["collection"]["movies"]] == ["One", "Two"], coll
+            code, fr = call("/api/tv/watchlist/franchises", token="tok-ada")
+            assert code == 200 and fr["items"] and fr["items"][0]["tmdb"] == 77, fr
+            assert fr["items"][0]["owned_count"] == 1 and fr["items"][0]["missing_count"] == 1, fr
+            code, kid_fr = call("/api/tv/watchlist/franchises", token="tok-kid")
+            assert code == 403, (code, kid_fr)
+
+            # Default upcoming stays Sonarr-only and backward compatible.
+            code, up = call("/api/tv/upcoming?days=7")
+            assert code == 200 and up["items"] and "show" in up["items"][0] and "kind" not in up["items"][0], up
+            code, cal = call("/api/tv/upcoming?days=30&include=all", token="tok-ada")
+            assert code == 200 and cal.get("ok") is True, cal
+            kinds = {(x.get("kind"), x.get("release_type")) for x in cal["items"]}
+            assert ("episode", "air") in kinds, cal
+            assert ("movie", "cinemas") in kinds, cal
+            assert any(x.get("release_type") == "followed" and x.get("title") == "Upcoming Hanks" for x in cal["items"]), cal
+            code, alias = call("/api/tv/calendar?days=30")
+            assert code == 200 and alias.get("ok") is True, alias
+            airs = [x.get("air") or "" for x in cal["items"]]
+            assert airs == sorted(airs), airs
+
+            # New followed credits notify once, never write to Arr.
+            notes = []
+            orig_notify = sy.notify
+            def capture(event, title, year=None, who="", detail="", poster="", dedupe=None):
+                notes.append((event, title, who, dedupe))
+                return orig_notify(event, title, year=year, who=who, detail=detail, poster=poster, dedupe=dedupe)
+            sy.notify = capture
+            sy.state.db.execute("UPDATE followed_people SET known_credits=?, last_checked_at=0 WHERE person_id=31",
+                                (json.dumps(["movie:13", "movie:9001"]),))
+            sy.state.db.commit()
+            first = discovery.check_followed_releases(sy, now=int(time.time()))
+            assert first["notified"] >= 1, first
+            assert any(n[0] == "discovery" and n[3] == "person:31:movie:9002" for n in notes), notes
+            notes.clear()
+            second = discovery.check_followed_releases(sy, now=int(time.time()) + 60)
+            assert second["checked"] == 0, second
+            later = discovery.check_followed_releases(sy, now=int(time.time()) + 13 * 3600)
+            assert later["notified"] == 0, later
+            assert not arr_writes, arr_writes
+            sy.settings.update({"notify_discovery": False})
+            sy.state.db.execute("UPDATE followed_people SET known_credits=?, last_checked_at=0 WHERE person_id=31",
+                                (json.dumps(["movie:13"]),))
+            sy.state.db.commit()
+            muted = discovery.check_followed_releases(sy, now=int(time.time()) + 20 * 3600)
+            assert muted["notified"] == 0, muted
+
+            ui = ui_source()
+            assert 'id="page-discovery"' in ui and 'name="notify_discovery"' in ui
+            assert "Followed people" in ui and "Shared filmography" in ui
+            assert "Franchise completion" in ui and "Release calendar" in ui
+            print("discovery tests OK")
+        finally:
+            requests.get = prev_get
+            app.requests.get = prev_get
+            requests.Session.request = prev_req
+            srv.shutdown()
+            jf.shutdown()
+            sy.state.db.close()
+            if prev_jf is None:
+                os.environ.pop("JELLYFIN_URL", None)
+            else:
+                os.environ["JELLYFIN_URL"] = prev_jf
+
+
+discovery_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

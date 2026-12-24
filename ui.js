@@ -26,6 +26,7 @@ function showPage(name) {
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "updates") loadUpdates();
   if (name === "watchlist") loadWatchlist();
+  if (name === "discovery") loadDiscovery();
   if (name === "settings") {
     const box = $("#updater-settings");
     if (box) box.scrollIntoView({block: "nearest"});
@@ -431,7 +432,7 @@ let wlGeneration = 0;
 async function wlApi(path, opts={}) {
   const generation = wlGeneration;
   const headers = {"Content-Type": "application/json"};
-  if (wlToken && path.startsWith("/api/tv/watchlist")) headers["X-Emby-Token"] = wlToken;
+  if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar"))) headers["X-Emby-Token"] = wlToken;
   try {
     const r = await fetch(path, {...opts, headers});
     const data = await r.json().catch(() => ({error: "Unexpected server response (" + r.status + ")"}));
@@ -485,6 +486,7 @@ function wlClearAuth() {
   if (importCard) importCard.classList.add("hidden");
   renderWatchlistAuth();
   renderWatchlistItems([]);
+  if (typeof renderDiscoveryGate === "function") renderDiscoveryGate();
 }
 function renderWatchlistGate(st) {
   const gate = $("#wlGate"), appBox = $("#wlApp");
@@ -1038,6 +1040,162 @@ $("#wlRestore").onchange = async () => {
     $("#wlIoMsg").textContent = "That file is not valid JSON.";
   }
 };
+
+function renderDiscoveryGate() {
+  const gate = $("#discGate");
+  if (!gate) return;
+  if (wlToken && wlProfile) {
+    gate.classList.add("hidden");
+    gate.textContent = "";
+  } else {
+    gate.classList.remove("hidden");
+    gate.innerHTML = `<span class="muted small">Sign in on the Watchlist page to follow people and check franchises.</span>`;
+  }
+}
+
+function discAir(value) {
+  const text = String(value || "");
+  return text ? text.slice(0, 10) : "";
+}
+
+async function loadDiscoveryFollows() {
+  const box = $("#discFollowList");
+  if (!box) return;
+  if (!wlToken) {
+    box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to follow people.</span>`;
+    return;
+  }
+  const data = await wlApi("/api/tv/watchlist/follows");
+  if (!data) return;
+  if (data.error) {
+    $("#discFollowMsg").textContent = data.error;
+    return;
+  }
+  const items = data.items || [];
+  box.innerHTML = items.length
+    ? items.map(x => `<div class="disc-row">
+        <div>${x.thumb ? `<img class="disc-thumb" src="${esc(x.thumb)}" alt="">` : ""}<strong>${esc(x.name)}</strong>
+          <div class="small muted">Followed ${esc(ago(x.added_at) || "just now")}</div></div>
+        <div><button class="ghost" type="button" data-disc-unfollow="${esc(x.person_id)}">Unfollow</button></div>
+      </div>`).join("")
+    : `<span class="muted small">Nobody followed yet.</span>`;
+  box.querySelectorAll("[data-disc-unfollow]").forEach(btn => {
+    btn.onclick = async () => {
+      const res = await wlApi("/api/tv/watchlist/follows/remove", {
+        method: "POST", body: JSON.stringify({person_id: Number(btn.dataset.discUnfollow)}),
+      });
+      if (!res) return;
+      $("#discFollowMsg").textContent = res.error || (res.removed ? "Unfollowed." : "That person was not followed.");
+      if (!res.error) loadDiscoveryFollows();
+    };
+  });
+}
+
+async function loadDiscoveryFranchises() {
+  const box = $("#discFranchiseList");
+  if (!box) return;
+  if (!wlToken) {
+    box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to check franchises.</span>`;
+    return;
+  }
+  $("#discFranchiseMsg").textContent = "Checking saved movies…";
+  const data = await wlApi("/api/tv/watchlist/franchises");
+  if (!data) return;
+  if (data.error) {
+    $("#discFranchiseMsg").textContent = data.error;
+    return;
+  }
+  $("#discFranchiseMsg").textContent = "";
+  const items = data.items || [];
+  box.innerHTML = items.length
+    ? items.map(x => {
+        const missing = (x.movies || []).filter(m => !m.hasFile);
+        return `<div class="disc-block">
+          <div><strong>${esc(x.title)}</strong>
+            <div class="small muted">${esc(x.owned_count)} / ${esc(x.total_count)} owned${x.complete ? " · complete" : ""}</div></div>
+          ${missing.length ? `<div class="small">Missing: ${missing.map(m => esc(m.title) + (m.year ? " (" + esc(m.year) + ")" : "")).join(", ")}</div>` : ""}
+        </div>`;
+      }).join("")
+    : `<span class="muted small">No collections found for saved movies.</span>`;
+}
+
+async function loadDiscoveryCalendar() {
+  const box = $("#discCalendarList");
+  if (!box) return;
+  $("#discCalendarMsg").textContent = "Loading calendar…";
+  const path = "/api/tv/calendar?days=30";
+  const data = wlToken ? await wlApi(path) : await api(path);
+  if (!data) return;
+  if (data.error) {
+    $("#discCalendarMsg").textContent = data.error;
+    return;
+  }
+  $("#discCalendarMsg").textContent = "";
+  const items = data.items || [];
+  box.innerHTML = items.length
+    ? items.map(x => {
+        const title = x.kind === "episode"
+          ? `${esc(x.show || x.title)} · S${esc(x.season)}E${esc(x.episode)} ${esc(x.title || "")}`
+          : esc(x.title);
+        const extra = x.release_type === "followed" && (x.followed_by || []).length
+          ? " · " + x.followed_by.map(esc).join(", ")
+          : (x.release_type ? " · " + esc(x.release_type) : "");
+        return `<div class="disc-row"><div><strong>${title}</strong>
+          <div class="small muted">${esc(discAir(x.air))}${extra}</div></div></div>`;
+      }).join("")
+    : `<span class="muted small">Nothing upcoming in the next 30 days.</span>`;
+}
+
+async function loadDiscovery() {
+  renderDiscoveryGate();
+  await loadDiscoveryFollows();
+  await loadDiscoveryFranchises();
+  await loadDiscoveryCalendar();
+}
+
+const discFollowForm = $("#discFollowForm");
+if (discFollowForm) discFollowForm.onsubmit = async e => {
+  e.preventDefault();
+  const name = ($("#discFollowName").value || "").trim();
+  if (!name) { $("#discFollowMsg").textContent = "Enter a name."; return; }
+  if (!wlToken) { $("#discFollowMsg").textContent = "Sign in on the Watchlist page first."; return; }
+  const res = await wlApi("/api/tv/watchlist/follows", {method: "POST", body: JSON.stringify({name})});
+  if (!res) return;
+  $("#discFollowMsg").textContent = res.error || ("Following " + ((res.item && res.item.name) || name) + ".");
+  if (!res.error) {
+    $("#discFollowName").value = "";
+    loadDiscoveryFollows();
+  }
+};
+
+const discSharedForm = $("#discSharedForm");
+if (discSharedForm) discSharedForm.onsubmit = async e => {
+  e.preventDefault();
+  const a = ($("#discPersonA").value || "").trim();
+  const b = ($("#discPersonB").value || "").trim();
+  if (!a || !b) { $("#discSharedMsg").textContent = "Enter two names."; return; }
+  $("#discSharedMsg").textContent = "Comparing…";
+  const data = await api("/api/tv/person/shared?q_a=" + encodeURIComponent(a) + "&q_b=" + encodeURIComponent(b));
+  if (data.error) {
+    $("#discSharedMsg").textContent = data.error;
+    $("#discSharedList").innerHTML = `<span class="muted small">No shared titles to show.</span>`;
+    return;
+  }
+  const people = data.people || [];
+  $("#discSharedMsg").textContent = people.length === 2
+    ? (people[0].name + " and " + people[1].name)
+    : "";
+  const shared = data.shared || [];
+  $("#discSharedList").innerHTML = shared.length
+    ? shared.map(x => `<div class="disc-row"><div><strong>${esc(x.title)}</strong>
+        <div class="small muted">${esc(x.kind)}${x.year ? " · " + esc(x.year) : ""}</div></div></div>`).join("")
+    : `<span class="muted small">No shared movies or shows in the loaded credits.</span>`;
+};
+
+const discFranchiseBtn = $("#discFranchiseBtn");
+if (discFranchiseBtn) discFranchiseBtn.onclick = () => loadDiscoveryFranchises();
+const discCalendarBtn = $("#discCalendarBtn");
+if (discCalendarBtn) discCalendarBtn.onclick = () => loadDiscoveryCalendar();
 
 loadSettings();
 refresh();

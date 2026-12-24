@@ -72,7 +72,13 @@ h1 { margin: 0 0 8px; font-weight: 800; font-size: 40px; letter-spacing: -0.03em
 }
 h2.gap, .card h2.gap { margin-top: 26px; }
 .toolbar.gap { margin-top: 16px; }
-#wlQuery, #wlManualId, #wlManualTitle { min-width: 8rem; flex: 1 1 10rem; }
+#wlQuery, #wlManualId, #wlManualTitle, #discFollowName, #discPersonA, #discPersonB { min-width: 8rem; flex: 1 1 10rem; }
+.disc-row, .disc-block {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center;
+  padding: 12px 0; border-top: 1px solid var(--line);
+}
+.disc-block { grid-template-columns: minmax(0, 1fr); }
+.disc-thumb { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; margin-right: 8px; vertical-align: middle; background: var(--raised-2); }
 #recentBox { margin-top: 4px; }
 #runBox + h2.eyebrow { margin-top: 28px; }
 
@@ -198,6 +204,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .wl-row { grid-template-columns: minmax(0, 1fr) auto; }
   .wl-actions { justify-content: flex-start; }
   .wl-actions [role="status"] { text-align: left; }
+  .disc-row { grid-template-columns: minmax(0, 1fr) auto; }
 }
 @media (max-width: 759px) {
   html { scroll-padding-bottom: 96px; }
@@ -219,6 +226,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   form .row { grid-template-columns: 1fr; }
   .stat .n { font-size: 34px; }
   .wl-row { grid-template-columns: minmax(0, 1fr); }
+  .disc-row { grid-template-columns: minmax(0, 1fr); }
   .wl-greek-picks { flex-direction: column; align-items: stretch; }
   .wl-greek-picks select { width: 100%; }
 }

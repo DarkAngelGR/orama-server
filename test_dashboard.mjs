@@ -296,6 +296,12 @@ assert(js.includes('JSON.stringify({offset:'), "Import must POST an offset");
 assert(js.includes("Forced Greek only") && js.includes("Greek subtitles"), "Greek labels missing");
 assert(js.includes("Greek status unknown") && js.includes("No Greek subtitles"), "none/unknown labels missing");
 assert(html.includes('name="notify_ready"') && html.includes('name="subtitle_retries"'), "Ready settings missing");
+assert(html.includes('name="notify_discovery"'), "Discovery notification setting missing");
+assert(html.includes('id="page-discovery"') && html.includes('id="discFollowForm"'), "Discovery page missing");
+assert(html.includes("Shared filmography") && html.includes("Franchise completion") && html.includes("Release calendar"),
+  "Discovery cards missing");
+assert(js.includes("/api/tv/watchlist/follows") && js.includes("/api/tv/person/shared"), "Discovery API calls missing");
+assert(js.includes("/api/tv/watchlist/franchises") && js.includes("/api/tv/calendar?days=30"), "Franchise/calendar calls missing");
 assert(html.includes('name="subtitle_retry_max"') && html.includes('name="subtitle_min_score"'), "Retry limits missing");
 assert(html.includes('name="jellyfin_api_key"'), "Jellyfin API key field missing");
 assert(js.includes("Retry Greek subtitles") && js.includes("Searching ("), "Watch status labels missing");
@@ -694,6 +700,67 @@ assert(!retryShowPanel.textContent.includes("Bazarr isn't set up in watchlist-sy
   "Changing episode must clear the previous retry error");
 assert(retryShowPanel.textContent.includes("No Greek subtitles"),
   "Episode change after a retry error must still refresh Greek status");
+
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/watchlist/follows" && method === "GET") {
+    return jsonResponse({ok: true, items: [{person_id: 31, name: "Tom Hanks", thumb: "", added_at: 1, last_checked_at: 0}]});
+  }
+  if (pathName === "/api/tv/watchlist/follows" && method === "POST") {
+    assert(body.name === "Meg Ryan", "Follow must send the typed name");
+    return jsonResponse({ok: true, item: {person_id: 5344, name: "Meg Ryan", thumb: "", added_at: 2, last_checked_at: 0}});
+  }
+  if (pathName === "/api/tv/watchlist/follows/remove" && method === "POST") {
+    assert(body.person_id === 31, "Unfollow must send the person id");
+    return jsonResponse({ok: true, removed: true});
+  }
+  if (pathName.startsWith("/api/tv/person/shared")) {
+    return jsonResponse({ok: true, people: [{name: "Tom Hanks"}, {name: "Meg Ryan"}],
+      shared: [{kind: "movie", title: "Shared Hit", year: 2026}]});
+  }
+  if (pathName === "/api/tv/watchlist/franchises") {
+    return jsonResponse({ok: true, items: [{
+      tmdb: 77, title: "Saga", owned_count: 1, total_count: 2, missing_count: 1, complete: false,
+      movies: [{title: "One", year: 2001, hasFile: true}, {title: "Two", year: 2003, hasFile: false}],
+    }]});
+  }
+  if (pathName.startsWith("/api/tv/calendar")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "episode", release_type: "air", show: "New Show", season: 1, episode: 1, title: "Sooner", air: "2026-12-26T01:00:00Z"},
+      {kind: "movie", release_type: "cinemas", title: "Cinema Night", air: "2026-12-28T00:00:00Z"},
+    ]});
+  }
+});
+vm.runInContext('showPage("discovery")', sandbox);
+await flush();
+await wait(20);
+assert($("#page-discovery") && !$("#page-discovery").classList.contains("hidden"), "Discovery page must open");
+assert($("#discFollowList").textContent.includes("Tom Hanks"), "Followed people must render");
+assert($("#discFranchiseList").textContent.includes("1 / 2 owned"), "Franchise counts must render");
+assert($("#discFranchiseList").textContent.includes("Two"), "Missing franchise parts must render");
+assert($("#discCalendarList").textContent.includes("New Show"), "Calendar episodes must render");
+assert($("#discCalendarList").textContent.includes("Cinema Night"), "Calendar movies must render");
+$("#discFollowName").value = "Meg Ryan";
+$("#discFollowForm").dispatch("submit");
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/watchlist/follows" && x.body && x.body.name === "Meg Ryan"),
+  "Follow form must POST the person name");
+$("#discFollowList").querySelector("[data-disc-unfollow]").click();
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/watchlist/follows/remove"),
+  "Unfollow must POST the remove endpoint");
+$("#discPersonA").value = "Tom Hanks";
+$("#discPersonB").value = "Meg Ryan";
+$("#discSharedForm").dispatch("submit");
+await wait(20);
+await flush();
+assert($("#discSharedList").textContent.includes("Shared Hit"), "Shared filmography must render compared titles");
+$("#discFranchiseBtn").click();
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.path === "/api/tv/watchlist/franchises"), "Franchise refresh must call the franchises endpoint");
+assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Discovery must keep the Jellyfin token in memory");
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));

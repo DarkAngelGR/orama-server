@@ -48,6 +48,7 @@ import requests
 
 import watchlist
 import ready
+import discovery
 
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -56,7 +57,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.1.0-alpha.1"
+VERSION = "3.2.0-alpha.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -120,6 +121,7 @@ FIELDS = {
     "notify_failed": ("NOTIFY_FAILED", True, bool),
     "notify_cleanup": ("NOTIFY_CLEANUP", True, bool),
     "notify_ready": ("NOTIFY_READY", True, bool),
+    "notify_discovery": ("NOTIFY_DISCOVERY", True, bool),
     "subtitle_retries": ("SUBTITLE_RETRIES", True, bool),
     "subtitle_retry_max": ("SUBTITLE_RETRY_MAX", 4, int),
     "subtitle_min_score": ("SUBTITLE_MIN_SCORE", 65, int),
@@ -274,6 +276,7 @@ class Config:
         self.notify_failed = s["notify_failed"]
         self.notify_cleanup = s["notify_cleanup"]
         self.notify_ready = s["notify_ready"]
+        self.notify_discovery = s["notify_discovery"]
         self.subtitle_retries = s["subtitle_retries"]
         self.subtitle_retry_max = s["subtitle_retry_max"]
         self.subtitle_min_score = s["subtitle_min_score"]
@@ -343,6 +346,7 @@ class State:
                     "PRIMARY KEY (profile, kind, ext_id))"
                 )
                 ready.ensure_table(self.db)
+                discovery.ensure_table(self.db)
 
     def get(self, k, default=None):
         with self.lock:
@@ -2772,9 +2776,14 @@ class Syncer:
                             rm = next(iter(dicts(json_or(rr, []))), None)
                             if rm:
                                 entry.update(inRadarr=True, hasFile=bool(rm.get("hasFile")), monitored=bool(rm.get("monitored")))
+                    date = m.get("releaseDate") or m.get("inCinemas") or m.get("digitalRelease") or ""
+                    if date:
+                        entry["release_date"] = str(date)[:10]
                     parts.append(entry)
-                parts.sort(key=lambda x: (x["year"] or 9999, x["title"]))
-                result = {"collection": {"title": c.get("title") or coll.get("title"), "tmdb": coll["tmdbId"], "movies": parts}}
+                parts = discovery.sort_collection_movies(parts)
+                result = discovery.enhance_collection({
+                    "collection": {"title": c.get("title") or coll.get("title"), "tmdb": coll["tmdbId"], "movies": parts}
+                })
         with self.cache_lock:
             now = time.time()
             # Expired entries were left in place, so every movie the TV ever
@@ -3570,7 +3579,7 @@ class Syncer:
             cfg = Config(self.settings.all())
             enabled = {"added": cfg.notify_added, "downloaded": cfg.notify_downloaded,
                        "failed": cfg.notify_failed, "cleanup": cfg.notify_cleanup,
-                       "ready": cfg.notify_ready}.get(event)
+                       "ready": cfg.notify_ready, "discovery": cfg.notify_discovery}.get(event)
             if not enabled or not (cfg.ntfy_url or cfg.discord_webhook):
                 return
             # Dry-run remembers its own key, so turning dry run off still sends the real event.
@@ -3759,12 +3768,18 @@ class Syncer:
 
 def notification_text(event, title, year=None, who="", detail=""):
     labels = {"added": "Added", "downloaded": "Downloaded", "failed": "Failed", "cleanup": "Cleanup",
-              "ready": "Ready"}
+              "ready": "Ready", "discovery": "Discovery"}
     name = str(title or "Untitled").strip()[:180] or "Untitled"
     if isinstance(year, str) and year.isdigit():
         year = int(year)
     if isinstance(year, int) and not isinstance(year, bool):
         name = f"{name} ({year})"
+    if event == "discovery":
+        who_name = str(who or "someone").strip()[:120] or "someone"
+        lines = []
+        if detail:
+            lines.append(str(detail).strip()[:300])
+        return f"New from {who_name}: {name}", "\n".join(lines)
     lines = []
     if who:
         lines.append("Requested by " + str(who).strip()[:200])
@@ -4663,17 +4678,30 @@ def make_handler(syncer, ui_password):
                     return self._send(200, syncer.tv_collection(tmdb))
                 except requests.RequestException as e:
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Radarr: ")})
-            if p == "/api/tv/upcoming":
+            if p in ("/api/tv/upcoming", "/api/tv/calendar"):
                 qs = parse_qs(urlparse(self.path).query)
+                include = (qs.get("include") or [""])[0]
+                expanded = p == "/api/tv/calendar" or include == "all"
                 try:
-                    days = int((qs.get("days") or ["7"])[0])
-                    if days < 1 or days > 365:
+                    raw_days = (qs.get("days") or [("30" if expanded else "7")])[0]
+                    days = int(raw_days)
+                    if expanded:
+                        if days < 1:
+                            raise ValueError
+                        days = discovery.clamp_calendar_days(days)
+                    elif days < 1 or days > 365:
                         raise ValueError
-                    return self._send(200, syncer.tv_upcoming(days))
                 except ValueError:
                     return self._send(400, {"error": "bad days"})
+                try:
+                    if expanded:
+                        profile = discovery.optional_profile(self)
+                        profile_id = profile["id"] if profile else None
+                        return self._send(200, discovery.calendar(syncer, days, profile_id))
+                    return self._send(200, syncer.tv_upcoming(days))
                 except requests.RequestException as e:
-                    return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Sonarr: ")})
+                    prefix = "Calendar: " if expanded else "Sonarr: "
+                    return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix=prefix)})
             if p == "/api/tv/lookup":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
@@ -4714,6 +4742,12 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_subtitles()
             if p == "/api/tv/watchlist/ready":
                 return self._watchlist_ready_list()
+            if p == "/api/tv/watchlist/follows":
+                return self._watchlist_follows()
+            if p == "/api/tv/watchlist/franchises":
+                return self._watchlist_franchises()
+            if p == "/api/tv/person/shared":
+                return self._person_shared()
             if p == "/api/tv/person":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
@@ -4856,6 +4890,10 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_import(body)
             if p == "/api/tv/watchlist/subtitles/retry":
                 return self._watchlist_subtitles_retry(body)
+            if p == "/api/tv/watchlist/follows":
+                return self._watchlist_follow(body)
+            if p == "/api/tv/watchlist/follows/remove":
+                return self._watchlist_unfollow(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -5175,6 +5213,56 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_fail(e)
             return self._send(200, {"ok": True, "items": ready.list_watch(syncer.state)})
 
+        def _watchlist_follows(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, discovery.list_follows(syncer.state, profile["id"]))
+
+        def _watchlist_follow(self, body):
+            try:
+                profile = self._watchlist_profile()
+                result = discovery.follow_person(syncer, profile["id"], body)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except discovery.DiscoveryError as e:
+                return self._send(e.status, {"error": e.message})
+            except requests.RequestException as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="TMDB: ")})
+            return self._send(200, result)
+
+        def _watchlist_unfollow(self, body):
+            try:
+                profile = self._watchlist_profile()
+                result = discovery.unfollow_person(syncer.state, profile["id"], body)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except discovery.DiscoveryError as e:
+                return self._send(e.status, {"error": e.message})
+            return self._send(200, result)
+
+        def _watchlist_franchises(self):
+            try:
+                profile = self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            try:
+                return self._send(200, discovery.list_franchises(syncer, profile["id"]))
+            except requests.RequestException as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Radarr: ")})
+
+        def _person_shared(self):
+            qs = parse_qs(urlparse(self.path).query)
+            try:
+                return self._send(200, discovery.shared_filmography(syncer, qs))
+            except discovery.DiscoveryError as e:
+                return self._send(e.status, {"error": e.message})
+            except LookupError as e:
+                return self._send(409, {"error": str(e)})
+            except requests.RequestException as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="TMDB: ")})
+
         def _watchlist_subtitles_retry(self, body):
             try:
                 profile = self._watchlist_profile()
@@ -5378,6 +5466,10 @@ def main():
             syncer.run_ready_checks()
         except Exception:
             log.exception("Ready checks failed")
+        try:
+            discovery.check_followed_releases(syncer)
+        except Exception:
+            log.exception("Discovery checks failed")
         try:
             syncer.maintain()
         except Exception:

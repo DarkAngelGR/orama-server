@@ -29,7 +29,7 @@ os.chmod(cli, os.stat(cli).st_mode | stat.S_IEXEC); \
 link="/usr/local/bin/apps2samsung-cli"; \
 os.path.lexists(link) and os.remove(link); \
 os.symlink(cli, link)'
-COPY app.py watchlist.py ready.py ui.html ui.css ui.js ./
+COPY app.py watchlist.py ready.py discovery.py ui.html ui.css ui.js ./
 COPY fonts ./fonts
 
 VOLUME /data
