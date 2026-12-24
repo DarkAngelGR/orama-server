@@ -298,6 +298,15 @@ assert(js.includes("Greek status unknown") && js.includes("No Greek subtitles"),
 assert(html.includes('name="notify_ready"') && html.includes('name="subtitle_retries"'), "Ready settings missing");
 assert(html.includes('name="notify_discovery"'), "Discovery notification setting missing");
 assert(html.includes('id="page-discovery"') && html.includes('id="discFollowForm"'), "Discovery page missing");
+assert(html.includes('id="page-household"') && html.includes('data-page="household"'), "Household page missing");
+assert(html.includes('id="hhGate"') && html.includes('id="hhShareToggle"') && html.includes('id="hhMemberList"'),
+  "Household sharing controls missing");
+assert(html.includes('id="hhSharedList"') && html.includes('id="hhNightProfiles"') && html.includes('id="hhNightRunBtn"'),
+  "Household Movie Night controls missing");
+assert(html.includes('id="hhNightPickBtn"') && html.includes('id="hhNightMatches"') && html.includes('id="hhNightList"'),
+  "Household Movie Night results missing");
+assert(js.includes("/api/tv/household/profiles") && js.includes("/api/tv/household/sharing"), "Household API calls missing");
+assert(js.includes("/api/tv/household/movie-night") && js.includes("/api/tv/household/list"), "Household list calls missing");
 assert(html.includes("Shared filmography") && html.includes("Franchise completion") && html.includes("Release calendar"),
   "Discovery cards missing");
 assert(js.includes("/api/tv/watchlist/follows") && js.includes("/api/tv/person/shared"), "Discovery API calls missing");
@@ -363,6 +372,22 @@ function defaultFetch(handlers) {
     if (pathName === "/api/tv/watchlist") return jsonResponse({profile, items});
     if (pathName === "/api/tv/watchlist/import" && method === "GET") {
       return jsonResponse({available: true, admin: true, plex_sync_configured: false, reason: ""});
+    }
+    if (pathName === "/api/tv/household/profiles") {
+      return jsonResponse({ok: true, me: {profile: profile.id, name: profile.name, shared: false, saved_count: 2},
+        profiles: [{profile: profile.id, name: profile.name, shared: false, is_me: true, saved_count: 2}],
+        shared_count: 0});
+    }
+    if (pathName.startsWith("/api/tv/household/list")) {
+      return jsonResponse({ok: true, me: {profile: profile.id, name: profile.name, shared: false, saved_count: 2},
+        shared_profiles: [], items: []});
+    }
+    if (pathName.startsWith("/api/tv/household/movie-night")) {
+      return jsonResponse({ok: true, selected_profiles: [{profile: profile.id, name: profile.name, is_me: true}],
+        matches: [], items: []});
+    }
+    if (pathName === "/api/tv/household/sharing" && method === "POST") {
+      return jsonResponse({ok: true, shared: !!(body && body.shared), profile: profile.id, name: profile.name});
     }
     return jsonResponse({});
   };
@@ -907,6 +932,174 @@ assert($("#discCalendarList").textContent.includes("Signed Calendar Show"),
   "A stale signed-out calendar must not overwrite the signed-in calendar");
 assert(!$("#discCalendarList").textContent.includes("Stale Public Film"),
   "An unauthenticated in-flight calendar must not replace newer signed-in state");
+
+vm.runInContext("wlClearAuth()", sandbox);
+vm.runInContext('showPage("household")', sandbox);
+await flush();
+await wait(20);
+assert($("#page-household") && !$("#page-household").classList.contains("hidden"), "Household page must open");
+assert(!$("#hhGate").classList.contains("hidden"), "Household must stay gated while signed out");
+assert($("#hhApp").classList.contains("hidden"), "Household app must stay hidden while signed out");
+assert($("#hhMemberList").textContent.includes("Sign in"), "Signed-out household must prompt for Watchlist sign-in");
+
+const hhMembers = [
+  {profile: "srv:ada", name: "Ada", shared: true, is_me: true, saved_count: 2},
+  {profile: "srv:bea", name: "Bea", shared: true, is_me: false, saved_count: 1},
+];
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/household/profiles") {
+    return jsonResponse({ok: true, me: {profile: "srv:ada", name: "Ada", shared: true, saved_count: 2},
+      profiles: hhMembers, shared_count: 2});
+  }
+  if (pathName.startsWith("/api/tv/household/list")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "movie", tmdb: 27205, title: "Inception", year: 2010, saved_by: ["Ada", "Bea"], saved_count: 2, in_my_list: true},
+      {kind: "movie", tmdb: 1, title: "<img src=x onerror=alert(1)>", year: 1999, saved_by: ["Bea"], saved_count: 1, in_my_list: false},
+    ]});
+  }
+  if (pathName === "/api/tv/household/sharing" && method === "POST") {
+    assert(body && typeof body.shared === "boolean", "Sharing toggle must POST a boolean");
+    return jsonResponse({ok: true, shared: body.shared, profile: "srv:ada", name: "Ada"});
+  }
+  if (pathName.startsWith("/api/tv/household/movie-night")) {
+    const playable = pathName.includes("playable=1");
+    const moviesOnly = pathName.includes("kind=movie");
+    const items = [
+      {kind: "movie", tmdb: 27205, title: "Inception", year: 2010, match_count: 2, saved_by: ["Ada", "Bea"],
+        playable: true, ready_status: "ready"},
+      {kind: "show", tvdb: 81189, title: "Breaking Bad", year: 2008, match_count: 1, saved_by: ["Ada"],
+        playable: false, ready_status: ""},
+    ].filter(x => (!moviesOnly || x.kind === "movie") && (!playable || x.playable));
+    return jsonResponse({ok: true, selected_profiles: hhMembers, matches: items.filter(x => x.match_count >= 2), items});
+  }
+});
+await signIn();
+vm.runInContext('showPage("household")', sandbox);
+await flush();
+await wait(20);
+assert($("#hhGate").classList.contains("hidden"), "Household gate must hide after sign-in");
+assert(!$("#hhApp").classList.contains("hidden"), "Household app must show after sign-in");
+assert($("#hhMemberList").textContent.includes("Bea"), "Household members must render shared peers");
+assert($("#hhSharedList").textContent.includes("Inception"), "Shared list must render overlapping titles");
+assert(!$("#hhSharedList").querySelector("img"), "Shared titles must be escaped");
+assert($("#hhSharedList").textContent.includes("<img src=x onerror=alert(1)>"),
+  "Escaped shared titles must remain visible as text");
+assert($("#hhShareToggle").textContent.includes("Stop sharing"), "Shared state must show the stop-sharing action");
+$("#hhShareToggle").click();
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/household/sharing" && x.body && x.body.shared === false),
+  "Sharing toggle must POST the next boolean state");
+
+assert($("#hhNightProfiles").querySelector("input[value='srv:bea']"), "Movie Night must list member checkboxes");
+$("#hhNightRunBtn").click();
+await wait(20);
+await flush();
+assert($("#hhNightMatches").textContent.includes("Inception"), "Movie Night matches must render overlapping titles");
+assert($("#hhNightList").textContent.includes("Breaking Bad"), "Movie Night list must render all picks");
+$("#hhNightKind").value = "movie";
+$("#hhNightKind").dispatch("change");
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.path.includes("/api/tv/household/movie-night") && x.path.includes("kind=movie")),
+  "Movie Night kind filter must request movies");
+assert(!$("#hhNightList").textContent.includes("Breaking Bad"), "Movie filter must hide shows");
+$("#hhNightPlayable").checked = true;
+$("#hhNightPlayable").dispatch("change");
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.path.includes("/api/tv/household/movie-night") && x.path.includes("playable=1")),
+  "Playable-only must request playable=1");
+$("#hhNightPickBtn").click();
+assert($("#hhNightMsg").textContent.includes("Tonight:"), "Pick one must choose a Movie Night title");
+
+$("#hhShareMsg").textContent = "Sharing…";
+$("#hhMemberMsg").textContent = "Loading members…";
+$("#hhSharedMsg").textContent = "Loading shared titles…";
+$("#hhNightMsg").textContent = "Finding picks…";
+vm.runInContext("wlClearAuth()", sandbox);
+assert(!$("#hhMemberList").textContent.includes("Bea"), "Logout must clear household members");
+assert(!$("#hhSharedList").textContent.includes("Inception"), "Logout must clear the shared list");
+assert(!$("#hhNightMatches").textContent.includes("Inception"), "Logout must clear Movie Night matches");
+assert(!$("#hhShareMsg").textContent && !$("#hhNightMsg").textContent, "Logout must clear household messages");
+assert($("#hhGate") && !$("#hhGate").classList.contains("hidden"), "Logout must restore the household gate");
+assert(!$("#hhNightProfiles").querySelector("input"), "Logout must clear Movie Night member checkboxes");
+
+await signIn();
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/tv/household/profiles") {
+    return jsonResponse({error: "Please sign in again."}, 401);
+  }
+});
+vm.runInContext('showPage("household")', sandbox);
+await wait(20);
+await flush();
+assert(!vm.runInContext("wlToken", sandbox), "A 401 household load must sign the dashboard out");
+assert(!$("#hhMemberMsg").textContent.includes("Loading"), "A 401 household load must not stay stuck loading");
+assert(!$("#hhSharedMsg").textContent.includes("Loading shared titles"),
+  "A 401 shared-list load must not stay stuck on Loading shared titles");
+
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/tv/household/profiles") {
+    return jsonResponse({ok: true, me: {profile: "srv:ada", name: "Ada", shared: true, saved_count: 2},
+      profiles: hhMembers, shared_count: 2});
+  }
+  if (pathName.startsWith("/api/tv/household/list")) {
+    return jsonResponse({ok: true, items: [
+      {kind: "movie", tmdb: 27205, title: "Inception", year: 2010, saved_by: ["Ada", "Bea"], saved_count: 2, in_my_list: true},
+    ]});
+  }
+});
+await signIn();
+await vm.runInContext("loadHousehold()", sandbox);
+await flush();
+await wait(20);
+assert($("#hhMemberList").textContent.includes("Bea"), "Household must reload after signing back in");
+
+let releaseNightFirst, releaseNightSecond;
+let nightWave = 0;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/tv/household/profiles") {
+    return jsonResponse({ok: true, me: {profile: "srv:ada", name: "Ada", shared: true, saved_count: 2},
+      profiles: hhMembers, shared_count: 2});
+  }
+  if (pathName.startsWith("/api/tv/household/list")) {
+    return jsonResponse({ok: true, items: []});
+  }
+  if (pathName.startsWith("/api/tv/household/movie-night")) {
+    nightWave++;
+    const wave = nightWave;
+    if (wave === 1) {
+      await new Promise(r => { releaseNightFirst = r; });
+      return jsonResponse({ok: true, matches: [], items: [
+        {kind: "movie", title: "Stale Night", year: 1990, match_count: 1, saved_by: ["Ada"], playable: false},
+      ]});
+    }
+    await new Promise(r => { releaseNightSecond = r; });
+    return jsonResponse({ok: true, matches: [
+      {kind: "movie", title: "Inception", year: 2010, match_count: 2, saved_by: ["Ada", "Bea"], playable: true},
+    ], items: [
+      {kind: "movie", title: "Inception", year: 2010, match_count: 2, saved_by: ["Ada", "Bea"], playable: true},
+    ]});
+  }
+});
+$("#hhNightRunBtn").click();
+await wait(10);
+assert(typeof releaseNightFirst === "function", "The first Movie Night run must still be in flight");
+$("#hhNightRunBtn").click();
+await wait(10);
+assert(typeof releaseNightSecond === "function", "The newer Movie Night run must start immediately");
+releaseNightSecond();
+await wait(20);
+await flush();
+assert($("#hhNightList").textContent.includes("Inception"), "The newer Movie Night run must render");
+releaseNightFirst();
+await wait(20);
+await flush();
+assert($("#hhNightList").textContent.includes("Inception"),
+  "An older Movie Night run must not overwrite the newer picks");
+assert(!$("#hhNightList").textContent.includes("Stale Night"),
+  "Out-of-order Movie Night results must be ignored");
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));

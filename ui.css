@@ -79,6 +79,14 @@ h2.gap, .card h2.gap { margin-top: 26px; }
 }
 .disc-block { grid-template-columns: minmax(0, 1fr); }
 .disc-thumb { width: 36px; height: 36px; border-radius: 50%; object-fit: cover; margin-right: 8px; vertical-align: middle; background: var(--raised-2); }
+.hh-row, .hh-block {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: center;
+  padding: 12px 0; border-top: 1px solid var(--line);
+}
+.hh-block { grid-template-columns: minmax(0, 1fr); }
+.hh-playable { color: var(--text); display: flex; gap: 8px; align-items: center; }
+#hhNightKind { width: auto; min-width: 8rem; max-width: 100%; }
+#hhNightProfiles { margin: 8px 0 4px; }
 #recentBox { margin-top: 4px; }
 #runBox + h2.eyebrow { margin-top: 28px; }
 
@@ -205,6 +213,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .wl-actions { justify-content: flex-start; }
   .wl-actions [role="status"] { text-align: left; }
   .disc-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .hh-row { grid-template-columns: minmax(0, 1fr) auto; }
 }
 @media (max-width: 759px) {
   html { scroll-padding-bottom: 96px; }
@@ -227,6 +236,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .stat .n { font-size: 34px; }
   .wl-row { grid-template-columns: minmax(0, 1fr); }
   .disc-row { grid-template-columns: minmax(0, 1fr); }
+  .hh-row { grid-template-columns: minmax(0, 1fr); }
   .wl-greek-picks { flex-direction: column; align-items: stretch; }
   .wl-greek-picks select { width: 100%; }
 }

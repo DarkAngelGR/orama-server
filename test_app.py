@@ -4,6 +4,8 @@ import requests
 import app
 import watchlist
 import discovery
+import household
+import ready
 
 def ui_source():
     chunks = []
@@ -4175,7 +4177,8 @@ def native_watchlist_tests():
         with open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8") as f:
             copied = f.read()
         assert "watchlist.py" in copied and "ready.py" in copied and "discovery.py" in copied
-        assert app.VERSION == "3.2.0-alpha.1"
+        assert "household.py" in copied
+        assert app.VERSION == "3.3.0-alpha.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -5134,6 +5137,294 @@ def discovery_tests():
 
 
 discovery_tests()
+
+
+def household_tests():
+    import base64 as b64
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest.mock import patch
+
+    OPEN_POLICY = {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True, "MaxParentalRating": None,
+                   "BlockedTags": [], "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []}
+    users = {
+        "tok-ada": {"Id": "user-ada", "ServerId": "srv-home", "Name": "Ada", "Policy": dict(OPEN_POLICY)},
+        "tok-bea": {"Id": "user-bea", "ServerId": "srv-home", "Name": "Bea", "Policy": dict(OPEN_POLICY)},
+        "tok-cal": {"Id": "user-cal", "ServerId": "srv-home", "Name": "Cal", "Policy": dict(OPEN_POLICY)},
+        "tok-kid": {"Id": "user-kid", "ServerId": "srv-home", "Name": "Kid",
+                    "Policy": {**OPEN_POLICY, "MaxParentalRating": 7}},
+        "tok-nopol": {"Id": "user-nopol", "ServerId": "srv-home", "Name": "NoPolicy"},
+        "tok-dis": {"Id": "user-dis", "ServerId": "srv-home", "Name": "Disabled",
+                    "Policy": {**OPEN_POLICY, "IsDisabled": True}},
+        "tok-zoe": {"Id": "user-zoe", "ServerId": "srv-other", "Name": "Zoe", "Policy": dict(OPEN_POLICY)},
+    }
+    jf_movies = [
+        {"Id": "movie-inc", "Name": "Inception", "Type": "Movie", "ProviderIds": {"Tmdb": "27205"},
+         "MediaSources": [{"Id": "v1", "Container": "mkv",
+                           "MediaStreams": [{"Type": "Video"}, {"Type": "Subtitle", "Language": "ell"}]}]},
+    ]
+    jf_series = [
+        {"Id": "series-bb", "Name": "Breaking Bad", "Type": "Series", "ProviderIds": {"Tvdb": "81189"}},
+    ]
+    arr_writes = []
+
+    class Jellyfin(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj=None):
+            raw = json.dumps(obj or {}).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            tok = (self.headers.get("X-Emby-Token") or "").strip()
+            user = users.get(tok)
+            if parsed.path.rstrip("/") == "/Users/Me":
+                if not user:
+                    return self._send(401, {"error": "bad token"})
+                return self._send(200, user)
+            if parsed.path.rstrip("/") != "/Items":
+                return self._send(404, {"error": "no"})
+            if not user:
+                return self._send(401, {"error": "bad token"})
+            qs = urllib.parse.parse_qs(parsed.query)
+            ids = (qs.get("Ids") or [""])[0]
+            include = (qs.get("IncludeItemTypes") or [""])[0]
+            if ids:
+                pool = jf_movies + jf_series
+                hit = [row for row in pool if row["Id"] == ids]
+                return self._send(200, {"Items": hit, "TotalRecordCount": len(hit)})
+            pool = jf_series if include == "Series" else jf_movies
+            return self._send(200, {"Items": pool, "TotalRecordCount": len(pool)})
+
+    jf = ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin)
+    threading.Thread(target=jf.serve_forever, daemon=True).start()
+    prev_jf = os.environ.get("JELLYFIN_URL")
+    os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf.server_port}"
+
+    def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
+        if method in ("POST", "PUT", "DELETE"):
+            arr_writes.append((method, url, json))
+        return Resp(body=[])
+
+    with tempfile.TemporaryDirectory() as td:
+        sy = app.Syncer(td)
+        pw = "hh-ui-secret"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(sy, pw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        basic = {"Authorization": "Basic " + b64.b64encode(("tv:" + pw).encode()).decode(),
+                 "Content-Type": "application/json"}
+
+        def call(path, body=None, token=None, password=True):
+            hdrs = dict(basic) if password else {"Content-Type": "application/json"}
+            if token:
+                hdrs["X-Emby-Token"] = token
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, method="POST" if body is not None else "GET",
+                                         data=data, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req) as r:
+                    raw = r.read()
+                    return r.status, json.loads(raw or b"{}")
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except Exception:
+                    parsed = {"error": raw.decode() if raw else ""}
+                return e.code, parsed
+
+        prev_req = requests.Session.request
+        requests.Session.request = arr_req
+        try:
+            assert app.VERSION == "3.3.0-alpha.1"
+            household.ensure_table(sy.state.db)
+            sy.state.db.execute("SELECT profile FROM household_profiles")
+
+            # Direct helper: touch must not overwrite an existing shared bit.
+            ada_profile = {"id": "srv-home:user-ada", "server_id": "srv-home", "user_id": "user-ada", "name": "Ada"}
+            household.touch_profile(sy.state, ada_profile)
+            household.set_sharing(sy.state, ada_profile, {"shared": True})
+            household.touch_profile(sy.state, {**ada_profile, "name": "Ada Lovelace"})
+            row = sy.state.db.execute(
+                "SELECT name, shared FROM household_profiles WHERE profile=?",
+                (ada_profile["id"],),
+            ).fetchone()
+            assert row[0] == "Ada Lovelace" and row[1] == 1, row
+            household.set_sharing(sy.state, ada_profile, {"shared": False})
+
+            try:
+                household.set_sharing(sy.state, ada_profile, {"shared": "true"})
+                raise AssertionError("string shared must fail")
+            except household.HouseholdError as e:
+                assert e.status == 400
+            try:
+                household.set_sharing(sy.state, ada_profile, {"shared": 1})
+                raise AssertionError("int shared must fail")
+            except household.HouseholdError as e:
+                assert e.status == 400
+
+            # Fail closed without a token, for restricted/Kids, missing policy, and disabled users.
+            code, body = call("/api/tv/household/profiles")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/household/list?kind=all")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/household/movie-night")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/household/sharing", {"shared": True})
+            assert code == 401, (code, body)
+            for tok in ("tok-kid", "tok-nopol", "tok-dis"):
+                for path, payload in (("/api/tv/household/profiles", None),
+                                      ("/api/tv/household/list?kind=all", None),
+                                      ("/api/tv/household/movie-night", None),
+                                      ("/api/tv/household/sharing", {"shared": True})):
+                    code, body = call(path, payload, token=tok)
+                    assert code == 403, (tok, path, code, body)
+
+            # Watchlist use records the profile. Unshared peers stay hidden.
+            code, saved = call("/api/tv/watchlist", {"kind": "movie", "tmdb": 27205, "title": "Inception", "year": 2010},
+                               token="tok-ada")
+            assert code == 200, saved
+            code, saved = call("/api/tv/watchlist", {"kind": "show", "tvdb": 81189, "title": "Breaking Bad", "year": 2008},
+                               token="tok-ada")
+            assert code == 200, saved
+            code, saved = call("/api/tv/watchlist", {"kind": "movie", "tmdb": 27205, "title": "Inception", "year": 2010},
+                               token="tok-bea")
+            assert code == 200, saved
+            code, saved = call("/api/tv/watchlist", {"kind": "movie", "tmdb": 155, "title": "The Dark Knight", "year": 2008},
+                               token="tok-cal")
+            assert code == 200, saved
+            code, saved = call("/api/tv/watchlist", {"kind": "movie", "tmdb": 11, "title": "Star Wars", "year": 1977},
+                               token="tok-zoe")
+            assert code == 200, saved
+
+            code, listed = call("/api/tv/household/profiles", token="tok-ada")
+            assert code == 200 and listed["ok"] is True, listed
+            assert listed["me"]["profile"] == "srv-home:user-ada" and listed["me"]["shared"] is False, listed
+            assert listed["me"]["saved_count"] == 2, listed
+            names = [p["name"] for p in listed["profiles"]]
+            assert names[0] == "Ada" and listed["profiles"][0]["is_me"] is True, listed
+            assert "Bea" not in names and "Cal" not in names and "Zoe" not in names, listed
+            assert listed["shared_count"] == 0, listed
+
+            code, bad = call("/api/tv/household/sharing", {"shared": "true"}, token="tok-ada")
+            assert code == 400, (code, bad)
+            code, bad = call("/api/tv/household/sharing", {"shared": 1}, token="tok-ada")
+            assert code == 400, (code, bad)
+            code, shared = call("/api/tv/household/sharing", {"shared": True}, token="tok-ada")
+            assert code == 200 and shared == {"ok": True, "shared": True, "profile": "srv-home:user-ada", "name": "Ada"}, shared
+            code, shared_b = call("/api/tv/household/sharing", {"shared": True}, token="tok-bea")
+            assert code == 200 and shared_b["shared"] is True, shared_b
+            code, shared_z = call("/api/tv/household/sharing", {"shared": True}, token="tok-zoe")
+            assert code == 200 and shared_z["shared"] is True, shared_z
+
+            code, listed = call("/api/tv/household/profiles", token="tok-ada")
+            names = [p["name"] for p in listed["profiles"]]
+            assert names[0] == "Ada" and "Bea" in names, listed
+            assert "Cal" not in names and "Zoe" not in names, listed
+            assert listed["shared_count"] == 2, listed  # Inception + Breaking Bad
+            bea = next(p for p in listed["profiles"] if p["name"] == "Bea")
+            assert bea["shared"] is True and bea["is_me"] is False and bea["saved_count"] == 1, bea
+
+            code, bad_kind = call("/api/tv/household/list?kind=episode", token="tok-ada")
+            assert code == 400, (code, bad_kind)
+            code, shared_list = call("/api/tv/household/list?kind=all", token="tok-ada")
+            assert code == 200 and shared_list["ok"] is True, shared_list
+            titles = [item["title"] for item in shared_list["items"]]
+            assert titles[0] == "Inception", shared_list
+            inception = shared_list["items"][0]
+            assert inception["saved_count"] == 2 and inception["in_my_list"] is True, inception
+            assert set(inception["saved_by"]) == {"Ada", "Bea"}, inception
+            assert inception["tmdb"] == 27205 and inception["tvdb"] is None, inception
+            assert "The Dark Knight" not in titles and "Star Wars" not in titles, shared_list
+            code, movies = call("/api/tv/household/list?kind=movie", token="tok-ada")
+            assert all(item["kind"] == "movie" for item in movies["items"]), movies
+            code, shows = call("/api/tv/household/list?kind=show", token="tok-ada")
+            assert [item["title"] for item in shows["items"]] == ["Breaking Bad"], shows
+
+            # Cross-server isolation: Zoe sees only her own server.
+            code, zoe_list = call("/api/tv/household/profiles", token="tok-zoe")
+            zoe_names = [p["name"] for p in zoe_list["profiles"]]
+            assert zoe_names == ["Zoe"], zoe_list
+            code, zoe_shared = call("/api/tv/household/list?kind=all", token="tok-zoe")
+            assert [item["title"] for item in zoe_shared["items"]] == ["Star Wars"], zoe_shared
+
+            ready.enqueue(sy.state, "movie", 27205, title="Inception", year=2010)
+            ready.update_watch(sy.state, "movie", 27205, -1, -1, status="ready", detail="Greek subtitles ready")
+            sy.settings.update({
+                "sonarr_url": "http://localhost:8989", "sonarr_api_key": "k",
+                "radarr_url": "http://localhost:7878", "radarr_api_key": "k",
+            })
+            arr_writes.clear()
+            with patch.object(requests.Session, "request", arr_req):
+                code, night = call("/api/tv/household/movie-night?kind=all&playable=0", token="tok-ada")
+            assert code == 200 and night["ok"] is True, night
+            selected = [p["name"] for p in night["selected_profiles"]]
+            assert selected[0] == "Ada" and "Bea" in selected and "Cal" not in selected, night
+            match_titles = [item["title"] for item in night["matches"]]
+            assert match_titles == ["Inception"], night
+            inception_n = night["matches"][0]
+            assert inception_n["match_count"] == 2 and inception_n["playable"] is True, inception_n
+            assert inception_n["jellyfin_id"] == "movie-inc", inception_n
+            assert inception_n["ready_status"] == "ready" and "Greek" in inception_n["ready_detail"], inception_n
+            item_titles = [item["title"] for item in night["items"]]
+            assert "Breaking Bad" in item_titles and "The Dark Knight" not in item_titles, night
+            bb = next(item for item in night["items"] if item["title"] == "Breaking Bad")
+            assert bb["playable"] is True and bb["jellyfin_id"] == "series-bb", bb
+
+            code, only_ada = call("/api/tv/household/movie-night?profiles=srv-home:user-ada&kind=all", token="tok-ada")
+            assert code == 200 and only_ada["matches"] == [], only_ada
+            assert {item["title"] for item in only_ada["items"]} == {"Inception", "Breaking Bad"}, only_ada
+
+            code, denied = call("/api/tv/household/movie-night?profiles=srv-home:user-cal", token="tok-ada")
+            assert code == 403, (code, denied)
+            code, denied = call("/api/tv/household/movie-night?profiles=srv-other:user-zoe", token="tok-ada")
+            assert code == 403, (code, denied)
+            code, denied = call("/api/tv/household/movie-night?profiles=" + ",".join(["srv-home:user-ada"] * 13),
+                                token="tok-ada")
+            # duplicates collapse, so this is still one profile
+            assert code == 200, (code, denied)
+            too_many = ",".join(f"srv-home:user-{i}" for i in range(13))
+            code, denied = call("/api/tv/household/movie-night?profiles=" + too_many, token="tok-ada")
+            assert code == 400, (code, denied)
+            code, bad_play = call("/api/tv/household/movie-night?playable=2", token="tok-ada")
+            assert code == 400, (code, bad_play)
+
+            # Save a title that is not in the fake library, share Cal, then filter playable.
+            code, saved = call("/api/tv/watchlist", {"kind": "movie", "tmdb": 999001, "title": "Missing Film"},
+                               token="tok-ada")
+            assert code == 200, saved
+            code, playable = call("/api/tv/household/movie-night?kind=movie&playable=1", token="tok-ada")
+            assert code == 200, playable
+            play_titles = [item["title"] for item in playable["items"]]
+            assert "Inception" in play_titles and "Missing Film" not in play_titles, playable
+            assert all(item["playable"] is True for item in playable["items"] + playable["matches"]), playable
+            assert arr_writes == [], arr_writes
+
+            ui = ui_source()
+            assert 'id="page-household"' in ui and 'id="hhShareToggle"' in ui
+            assert 'id="hhNightRunBtn"' in ui and 'id="hhNightPickBtn"' in ui
+            print("household tests OK")
+        finally:
+            requests.Session.request = prev_req
+            srv.shutdown()
+            jf.shutdown()
+            sy.state.db.close()
+            if prev_jf is None:
+                os.environ.pop("JELLYFIN_URL", None)
+            else:
+                os.environ["JELLYFIN_URL"] = prev_jf
+
+
+household_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

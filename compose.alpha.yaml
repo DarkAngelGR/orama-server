@@ -2,7 +2,7 @@
 name: orama-server-alpha
 services:
   server:
-    image: orama-server:3.2.0-alpha.1
+    image: orama-server:3.3.0-alpha.1
     build: .
     ports:
       - "${ORAMA_ALPHA_BIND_IP:-127.0.0.1}:${ORAMA_ALPHA_PORT:-18789}:8789"

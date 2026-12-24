@@ -27,6 +27,7 @@ function showPage(name) {
   if (name === "updates") loadUpdates();
   if (name === "watchlist") loadWatchlist();
   if (name === "discovery") loadDiscovery();
+  if (name === "household") loadHousehold();
   if (name === "settings") {
     const box = $("#updater-settings");
     if (box) box.scrollIntoView({block: "nearest"});
@@ -432,7 +433,7 @@ let wlGeneration = 0;
 async function wlApi(path, opts={}) {
   const generation = wlGeneration;
   const headers = {"Content-Type": "application/json"};
-  if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar"))) headers["X-Emby-Token"] = wlToken;
+  if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/household") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar"))) headers["X-Emby-Token"] = wlToken;
   try {
     const r = await fetch(path, {...opts, headers});
     const data = await r.json().catch(() => ({error: "Unexpected server response (" + r.status + ")"}));
@@ -488,6 +489,8 @@ function wlClearAuth() {
   renderWatchlistItems([]);
   if (typeof clearDiscoveryState === "function") clearDiscoveryState();
   else if (typeof renderDiscoveryGate === "function") renderDiscoveryGate();
+  if (typeof clearHouseholdState === "function") clearHouseholdState();
+  else if (typeof renderHouseholdGate === "function") renderHouseholdGate();
 }
 function renderWatchlistGate(st) {
   const gate = $("#wlGate"), appBox = $("#wlApp");
@@ -858,6 +861,7 @@ async function loadWatchlist() {
   renderWatchlistAuth();
   renderWatchlistItems(data.items);
   wlShowImport();
+  if (typeof loadHousehold === "function") loadHousehold();
 }
 async function wlSave(kind, extId, title, year) {
   const body = {kind, title: title || "", year};
@@ -1246,6 +1250,307 @@ const discFranchiseBtn = $("#discFranchiseBtn");
 if (discFranchiseBtn) discFranchiseBtn.onclick = () => loadDiscoveryFranchises();
 const discCalendarBtn = $("#discCalendarBtn");
 if (discCalendarBtn) discCalendarBtn.onclick = () => loadDiscoveryCalendar();
+
+let hhProfilesSeq = 0;
+let hhListSeq = 0;
+let hhNightSeq = 0;
+let hhShareSeq = 0;
+let hhShared = false;
+let hhNightMatches = [];
+let hhNightItems = [];
+
+function hhSignedIn() {
+  return !!(wlToken && wlProfile);
+}
+
+function renderHouseholdGate() {
+  const gate = $("#hhGate");
+  const appBox = $("#hhApp");
+  if (!gate) return;
+  if (hhSignedIn()) {
+    gate.classList.add("hidden");
+    gate.textContent = "";
+    if (appBox) appBox.classList.remove("hidden");
+  } else {
+    gate.classList.remove("hidden");
+    gate.innerHTML = `<span class="muted small">Sign in on the Watchlist page to share lists and plan Movie Night.</span>`;
+    if (appBox) appBox.classList.add("hidden");
+  }
+}
+
+function hhKindLabel(kind) {
+  return kind === "show" ? "Show" : "Movie";
+}
+
+function hhTitleLine(item) {
+  const year = item && item.year ? " (" + esc(item.year) + ")" : "";
+  return `<strong>${esc((item && item.title) || "Untitled")}</strong>${year}`;
+}
+
+function renderHouseholdShare() {
+  const status = $("#hhShareStatus");
+  const btn = $("#hhShareToggle");
+  if (status) {
+    status.textContent = hhShared
+      ? "Your list is shared with the household."
+      : "Your list is private until you share it.";
+  }
+  if (btn) btn.textContent = hhShared ? "Stop sharing" : "Share my list";
+}
+
+function clearHouseholdState() {
+  hhProfilesSeq++;
+  hhListSeq++;
+  hhNightSeq++;
+  hhShareSeq++;
+  hhShared = false;
+  hhNightMatches = [];
+  hhNightItems = [];
+  const playable = $("#hhNightPlayable");
+  if (playable) playable.checked = false;
+  const kind = $("#hhNightKind");
+  if (kind) kind.value = "all";
+  for (const id of ["hhShareMsg", "hhMemberMsg", "hhSharedMsg", "hhNightMsg", "hhShareStatus"]) {
+    const el = $("#" + id);
+    if (el) el.textContent = "";
+  }
+  const members = $("#hhMemberList");
+  if (members) members.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see household members.</span>`;
+  const shared = $("#hhSharedList");
+  if (shared) shared.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see the shared list.</span>`;
+  const profiles = $("#hhNightProfiles");
+  if (profiles) profiles.innerHTML = "";
+  const matches = $("#hhNightMatches");
+  if (matches) matches.innerHTML = `<span class="muted small">Sign in on the Watchlist page to plan Movie Night.</span>`;
+  const list = $("#hhNightList");
+  if (list) list.innerHTML = `<span class="muted small">Sign in on the Watchlist page to plan Movie Night.</span>`;
+  renderHouseholdShare();
+  renderHouseholdGate();
+}
+
+function renderHouseholdMembers(profiles) {
+  const box = $("#hhMemberList");
+  if (!box) return;
+  const items = Array.isArray(profiles) ? profiles : [];
+  box.innerHTML = items.length
+    ? items.map(x => `<div class="hh-row">
+        <div><strong>${esc(x.name || "Member")}</strong>
+          <div class="small muted">${x.is_me ? "You" : "Shared"} · ${esc(x.saved_count || 0)} saved</div></div>
+        <div class="small muted">${x.shared ? "Shared" : "Private"}</div>
+      </div>`).join("")
+    : `<span class="muted small">Nobody has shared a list yet.</span>`;
+}
+
+function renderHouseholdShared(items) {
+  const box = $("#hhSharedList");
+  if (!box) return;
+  const rows = Array.isArray(items) ? items : [];
+  box.innerHTML = rows.length
+    ? rows.map(x => `<div class="hh-row">
+        <div>${hhTitleLine(x)}
+          <div class="small muted">${esc(hhKindLabel(x.kind))} · saved by ${esc((x.saved_by || []).join(", ") || "household")}${x.in_my_list ? " · on your list" : ""}</div></div>
+        <div class="small muted">${esc(x.saved_count || 0)}</div>
+      </div>`).join("")
+    : `<span class="muted small">Shared titles appear here after someone opts in.</span>`;
+}
+
+function renderNightProfiles(profiles) {
+  const box = $("#hhNightProfiles");
+  if (!box) return;
+  const items = Array.isArray(profiles) ? profiles : [];
+  const previous = new Set([...box.querySelectorAll("input[type=checkbox]")].filter(el => el.checked).map(el => el.value));
+  box.innerHTML = items.length
+    ? items.map(x => {
+        const id = String(x.profile || "");
+        const checked = previous.size ? previous.has(id) : true;
+        return `<label><input type="checkbox" value="${esc(id)}"${checked ? " checked" : ""}> ${esc(x.name || "Member")}${x.is_me ? " (you)" : ""}</label>`;
+      }).join("")
+    : `<span class="muted small">No household members to pick yet.</span>`;
+}
+
+function hhNightMeta(item) {
+  const bits = [hhKindLabel(item.kind)];
+  if (item.match_count) bits.push(item.match_count + " want");
+  if (item.playable) bits.push("Playable");
+  if (item.ready_status) bits.push(item.ready_status);
+  if ((item.saved_by || []).length) bits.push((item.saved_by || []).join(", "));
+  return bits.map(esc).join(" · ");
+}
+
+function renderNightRows(box, items, emptyText) {
+  if (!box) return;
+  const rows = Array.isArray(items) ? items : [];
+  box.innerHTML = rows.length
+    ? rows.map(x => `<div class="hh-row">
+        <div>${hhTitleLine(x)}
+          <div class="small muted">${hhNightMeta(x)}</div></div>
+      </div>`).join("")
+    : `<span class="muted small">${esc(emptyText)}</span>`;
+}
+
+function selectedNightProfiles() {
+  const box = $("#hhNightProfiles");
+  if (!box) return [];
+  return [...box.querySelectorAll("input[type=checkbox]")].filter(el => el.checked).map(el => el.value).filter(Boolean);
+}
+
+async function loadHouseholdProfiles() {
+  const box = $("#hhMemberList");
+  if (!box) return [];
+  const seq = ++hhProfilesSeq;
+  const generation = wlGeneration;
+  if (!hhSignedIn()) {
+    box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see household members.</span>`;
+    return [];
+  }
+  const data = await wlApi("/api/tv/household/profiles");
+  if (seq !== hhProfilesSeq || generation !== wlGeneration) return [];
+  if (!data) {
+    $("#hhMemberMsg").textContent = "";
+    return [];
+  }
+  if (data.error) {
+    $("#hhMemberMsg").textContent = data.error;
+    return [];
+  }
+  $("#hhMemberMsg").textContent = "";
+  hhShared = !!(data.me && data.me.shared);
+  renderHouseholdShare();
+  renderHouseholdMembers(data.profiles || []);
+  renderNightProfiles(data.profiles || []);
+  return data.profiles || [];
+}
+
+async function loadHouseholdList() {
+  const box = $("#hhSharedList");
+  if (!box) return;
+  const seq = ++hhListSeq;
+  const generation = wlGeneration;
+  if (!hhSignedIn()) {
+    box.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see the shared list.</span>`;
+    return;
+  }
+  $("#hhSharedMsg").textContent = "Loading shared titles…";
+  const data = await wlApi("/api/tv/household/list?kind=all");
+  if (seq !== hhListSeq || generation !== wlGeneration) return;
+  if (!data) {
+    $("#hhSharedMsg").textContent = "";
+    return;
+  }
+  if (data.error) {
+    $("#hhSharedMsg").textContent = data.error;
+    return;
+  }
+  $("#hhSharedMsg").textContent = "";
+  renderHouseholdShared(data.items || []);
+}
+
+async function loadHousehold() {
+  renderHouseholdGate();
+  if (!hhSignedIn()) {
+    const members = $("#hhMemberList");
+    if (members) members.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see household members.</span>`;
+    const shared = $("#hhSharedList");
+    if (shared) shared.innerHTML = `<span class="muted small">Sign in on the Watchlist page to see the shared list.</span>`;
+    return;
+  }
+  await loadHouseholdProfiles();
+  await loadHouseholdList();
+}
+
+async function runMovieNight() {
+  const seq = ++hhNightSeq;
+  const generation = wlGeneration;
+  if (!hhSignedIn()) {
+    $("#hhNightMsg").textContent = "Sign in on the Watchlist page first.";
+    return;
+  }
+  const picked = selectedNightProfiles();
+  if (!picked.length) {
+    $("#hhNightMsg").textContent = "Pick at least one member.";
+    return;
+  }
+  const kind = ($("#hhNightKind") && $("#hhNightKind").value) || "all";
+  const playable = $("#hhNightPlayable") && $("#hhNightPlayable").checked ? "1" : "0";
+  $("#hhNightMsg").textContent = "Finding picks…";
+  const path = "/api/tv/household/movie-night?profiles=" + encodeURIComponent(picked.join(","))
+    + "&kind=" + encodeURIComponent(kind) + "&playable=" + playable;
+  const data = await wlApi(path);
+  if (seq !== hhNightSeq || generation !== wlGeneration) return;
+  if (!data) {
+    $("#hhNightMsg").textContent = "";
+    return;
+  }
+  if (data.error) {
+    $("#hhNightMsg").textContent = data.error;
+    hhNightMatches = [];
+    hhNightItems = [];
+    renderNightRows($("#hhNightMatches"), [], "No overlapping picks.");
+    renderNightRows($("#hhNightList"), [], "No picks for the selected members.");
+    return;
+  }
+  hhNightMatches = data.matches || [];
+  hhNightItems = data.items || [];
+  $("#hhNightMsg").textContent = hhNightItems.length
+    ? (hhNightMatches.length + " overlapping · " + hhNightItems.length + " picks")
+    : "No picks for the selected members.";
+  renderNightRows($("#hhNightMatches"), hhNightMatches, "No titles wanted by two or more members.");
+  renderNightRows($("#hhNightList"), hhNightItems, "No picks for the selected members.");
+}
+
+function pickMovieNight() {
+  const pool = hhNightMatches.length ? hhNightMatches : hhNightItems;
+  if (!pool.length) {
+    $("#hhNightMsg").textContent = "Find picks first.";
+    return;
+  }
+  const top = pool[0].match_count || 0;
+  const best = pool.filter(x => (x.match_count || 0) === top);
+  const choice = best[Math.floor(Math.random() * best.length)] || pool[0];
+  const year = choice.year ? " (" + choice.year + ")" : "";
+  $("#hhNightMsg").textContent = "Tonight: " + (choice.title || "Untitled") + year;
+}
+
+const hhShareToggle = $("#hhShareToggle");
+if (hhShareToggle) hhShareToggle.onclick = async () => {
+  if (!hhSignedIn()) {
+    $("#hhShareMsg").textContent = "Sign in on the Watchlist page first.";
+    return;
+  }
+  const seq = ++hhShareSeq;
+  const generation = wlGeneration;
+  const next = !hhShared;
+  hhShareToggle.disabled = true;
+  $("#hhShareMsg").textContent = next ? "Sharing…" : "Updating…";
+  const res = await wlApi("/api/tv/household/sharing", {method: "POST", body: JSON.stringify({shared: next})});
+  hhShareToggle.disabled = false;
+  if (seq !== hhShareSeq || generation !== wlGeneration) return;
+  if (!res) {
+    $("#hhShareMsg").textContent = "";
+    return;
+  }
+  if (res.error) {
+    $("#hhShareMsg").textContent = res.error;
+    return;
+  }
+  hhShared = !!res.shared;
+  renderHouseholdShare();
+  $("#hhShareMsg").textContent = hhShared ? "Your list is now shared." : "Your list is private again.";
+  loadHousehold();
+};
+
+const hhNightRunBtn = $("#hhNightRunBtn");
+if (hhNightRunBtn) hhNightRunBtn.onclick = () => runMovieNight();
+const hhNightPickBtn = $("#hhNightPickBtn");
+if (hhNightPickBtn) hhNightPickBtn.onclick = () => pickMovieNight();
+const hhNightKind = $("#hhNightKind");
+if (hhNightKind) hhNightKind.onchange = () => {
+  if (hhNightItems.length || hhNightMatches.length) runMovieNight();
+};
+const hhNightPlayable = $("#hhNightPlayable");
+if (hhNightPlayable) hhNightPlayable.onchange = () => {
+  if (hhNightItems.length || hhNightMatches.length) runMovieNight();
+};
 
 loadSettings();
 refresh();

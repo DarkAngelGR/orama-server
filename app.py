@@ -49,6 +49,7 @@ import requests
 import watchlist
 import ready
 import discovery
+import household
 
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +58,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.2.0-alpha.1"
+VERSION = "3.3.0-alpha.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -347,6 +348,7 @@ class State:
                 )
                 ready.ensure_table(self.db)
                 discovery.ensure_table(self.db)
+                household.ensure_table(self.db)
 
     def get(self, k, default=None):
         with self.lock:
@@ -4746,6 +4748,12 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_follows()
             if p == "/api/tv/watchlist/franchises":
                 return self._watchlist_franchises()
+            if p == "/api/tv/household/profiles":
+                return self._household_profiles()
+            if p == "/api/tv/household/list":
+                return self._household_list()
+            if p == "/api/tv/household/movie-night":
+                return self._household_movie_night()
             if p == "/api/tv/person/shared":
                 return self._person_shared()
             if p == "/api/tv/person":
@@ -4894,6 +4902,8 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_follow(body)
             if p == "/api/tv/watchlist/follows/remove":
                 return self._watchlist_unfollow(body)
+            if p == "/api/tv/household/sharing":
+                return self._household_sharing(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -5053,7 +5063,58 @@ def make_handler(syncer, ui_password):
         def _watchlist_profile(self):
             self._watchlist_ready()
             token = watchlist.token_from_headers(self.headers)
-            return watchlist.verify_session(token, version=VERSION)
+            profile = watchlist.verify_session(token, version=VERSION)
+            household.touch_profile(syncer.state, profile)
+            return profile
+
+        def _household_fail(self, err):
+            return self._send(err.status, {"error": err.message})
+
+        def _household_profile(self):
+            return self._watchlist_profile()
+
+        def _household_query(self):
+            return parse_qs(urlparse(self.path).query)
+
+        def _household_profiles(self):
+            try:
+                profile = self._household_profile()
+                return self._send(200, household.list_profiles(syncer.state, profile))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except household.HouseholdError as e:
+                return self._household_fail(e)
+
+        def _household_list(self):
+            try:
+                profile = self._household_profile()
+                qs = self._household_query()
+                kind = (qs.get("kind") or ["all"])[0]
+                return self._send(200, household.shared_list(syncer.state, profile, kind))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except household.HouseholdError as e:
+                return self._household_fail(e)
+
+        def _household_movie_night(self):
+            try:
+                profile = self._household_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, household.movie_night(
+                    syncer.state, profile, token, self._household_query(), version=VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except household.HouseholdError as e:
+                return self._household_fail(e)
+
+        def _household_sharing(self, body):
+            try:
+                profile = self._household_profile()
+                return self._send(200, household.set_sharing(syncer.state, profile, body))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except household.HouseholdError as e:
+                return self._household_fail(e)
 
         def _jellyfin_request_gate(self):
             # Plex TVs send no Jellyfin token. A Jellyfin TV that does must use
