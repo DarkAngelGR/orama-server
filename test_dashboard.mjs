@@ -1,0 +1,566 @@
+import fs from "node:fs";
+import path from "node:path";
+import vm from "node:vm";
+import {fileURLToPath} from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const VOID = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"]);
+
+function decode(s) {
+  return String(s).replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+}
+
+class ClassList {
+  constructor(el) { this.el = el; }
+  _set() { return new Set(String(this.el.className || "").split(/\s+/).filter(Boolean)); }
+  _write(set) { this.el.className = [...set].join(" "); }
+  add(...names) { const s = this._set(); names.forEach(n => s.add(n)); this._write(s); }
+  remove(...names) { const s = this._set(); names.forEach(n => s.delete(n)); this._write(s); }
+  contains(name) { return this._set().has(name); }
+  toggle(name, force) {
+    const s = this._set();
+    const on = force === undefined ? !s.has(name) : !!force;
+    if (on) s.add(name); else s.delete(name);
+    this._write(s);
+    return on;
+  }
+}
+
+class El {
+  constructor(tag, doc) {
+    this.tagName = String(tag || "div").toUpperCase();
+    this.ownerDocument = doc;
+    this.parentNode = null;
+    this.childNodes = [];
+    this.attrs = {};
+    this.className = "";
+    this.style = {};
+    this.dataset = {};
+    this._listeners = {};
+    this._value = "";
+    this.disabled = false;
+    this.checked = false;
+    this.selected = false;
+    this.onclick = null;
+    this.onchange = null;
+    this.onsubmit = null;
+    this.classList = new ClassList(this);
+  }
+  get children() { return this.childNodes.filter(n => n instanceof El); }
+  get isConnected() {
+    let n = this;
+    while (n) {
+      if (n === this.ownerDocument) return true;
+      n = n.parentNode;
+    }
+    return false;
+  }
+  get parentElement() { return this.parentNode instanceof El ? this.parentNode : null; }
+  get id() { return this.attrs.id || ""; }
+  set id(v) { this.setAttribute("id", v); }
+  get hidden() { return this.classList.contains("hidden"); }
+  get value() {
+    if (this.tagName === "SELECT") {
+      const opt = this.children.find(c => c.tagName === "OPTION" && c.selected) || this.children.find(c => c.tagName === "OPTION");
+      return opt ? opt.value : "";
+    }
+    return this._value;
+  }
+  set value(v) {
+    if (this.tagName === "SELECT") {
+      const want = String(v);
+      this.children.forEach(c => { if (c.tagName === "OPTION") c.selected = c.value === want; });
+      return;
+    }
+    this._value = String(v ?? "");
+  }
+  get options() { return this.children.filter(c => c.tagName === "OPTION"); }
+  get elements() {
+    const named = [];
+    const walk = n => {
+      n.children.forEach(c => {
+        if (c.attrs.name) named.push(c);
+        walk(c);
+      });
+    };
+    walk(this);
+    named.forEach((el, i) => { named[el.attrs.name] = el; named[i] = el; });
+    return named;
+  }
+  setAttribute(name, value) {
+    const v = String(value);
+    this.attrs[name] = v;
+    if (name === "class") this.className = v;
+    if (name === "id") this.attrs.id = v;
+    if (name.startsWith("data-")) {
+      const key = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[key] = v;
+    }
+    if (name === "disabled") this.disabled = true;
+    if (name === "checked") this.checked = true;
+    if (name === "selected") this.selected = true;
+    if (name === "value") this._value = v;
+    if (name === "type") this.type = v;
+    if (name === "name") this.name = v;
+  }
+  getAttribute(name) { return this.attrs[name] ?? null; }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  removeChild(child) {
+    this.childNodes = this.childNodes.filter(n => n !== child);
+    child.parentNode = null;
+    return child;
+  }
+  get textContent() {
+    return this.childNodes.map(n => n instanceof El ? n.textContent : String(n)).join("");
+  }
+  set textContent(v) {
+    this.childNodes.forEach(n => { if (n instanceof El) n.parentNode = null; });
+    this.childNodes = [];
+    if (v != null && v !== "") this.childNodes.push(String(v));
+  }
+  get innerHTML() { return this.childNodes.map(n => n instanceof El ? n.outerHTML : String(n)).join(""); }
+  set innerHTML(html) {
+    this.childNodes.forEach(n => { if (n instanceof El) n.parentNode = null; });
+    this.childNodes = [];
+    parseFragment(String(html ?? ""), this, this.ownerDocument);
+    if (this.tagName === "SELECT") {
+      const selected = this.children.find(c => c.tagName === "OPTION" && (c.selected || c.attrs.selected != null));
+      if (selected) this.value = selected.value;
+    }
+  }
+  get outerHTML() {
+    const attrs = Object.entries(this.attrs).map(([k, v]) => ` ${k}="${v}"`).join("");
+    if (VOID.has(this.tagName.toLowerCase())) return `<${this.tagName.toLowerCase()}${attrs}>`;
+    return `<${this.tagName.toLowerCase()}${attrs}>${this.innerHTML}</${this.tagName.toLowerCase()}>`;
+  }
+  addEventListener(type, fn) { (this._listeners[type] ||= []).push(fn); }
+  dispatch(type, event = {}) {
+    const ev = {preventDefault() {}, target: this, ...event};
+    if (type === "click" && typeof this.onclick === "function") this.onclick(ev);
+    if (type === "change" && typeof this.onchange === "function") this.onchange(ev);
+    if (type === "submit" && typeof this.onsubmit === "function") this.onsubmit(ev);
+    (this._listeners[type] || []).forEach(fn => fn(ev));
+  }
+  click() { if (!this.disabled) this.dispatch("click"); }
+  reset() {
+    const walk = n => n.children.forEach(c => {
+      if (c.tagName === "INPUT" || c.tagName === "SELECT" || c.tagName === "TEXTAREA") c.value = c.attrs.value || "";
+      walk(c);
+    });
+    walk(this);
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const parts = String(sel).split(",").map(s => s.trim()).filter(Boolean);
+    const walk = n => {
+      n.children.forEach(c => {
+        if (parts.some(p => matchSelector(c, p, this))) out.push(c);
+        walk(c);
+      });
+    };
+    walk(this);
+    return out;
+  }
+  closest() { return null; }
+  scrollIntoView() {}
+}
+
+function matchSimple(el, simple) {
+  if (!simple || simple === "*") return true;
+  const re = /([#.]?[\w-]+|\[[^\]]+\])/g;
+  const tokens = simple.match(re) || [];
+  return tokens.every(tok => {
+    if (tok.startsWith("#")) return el.id === tok.slice(1);
+    if (tok.startsWith(".")) return el.classList.contains(tok.slice(1));
+    if (tok.startsWith("[")) {
+      const m = tok.match(/^\[([^\]=\s]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]+)))?\]$/);
+      if (!m) return false;
+      const name = m[1];
+      const want = m[2] ?? m[3] ?? m[4];
+      const got = name.startsWith("data-")
+        ? el.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())]
+        : (name === "type" ? (el.type || el.attrs.type) : el.getAttribute(name));
+      return want == null ? got != null && got !== "" || el.attrs[name] != null : String(got) === want;
+    }
+    return el.tagName === tok.toUpperCase();
+  });
+}
+
+function matchSelector(el, selector, root) {
+  const steps = selector.trim().split(/\s+/);
+  if (!matchSimple(el, steps[steps.length - 1])) return false;
+  let node = el.parentNode;
+  for (let i = steps.length - 2; i >= 0; i--) {
+    let found = false;
+    while (node && node !== root.parentNode) {
+      if (node instanceof El && matchSimple(node, steps[i])) { found = true; node = node.parentNode; break; }
+      node = node.parentNode;
+    }
+    if (!found) return false;
+  }
+  return true;
+}
+
+function parseFragment(html, parent, doc) {
+  const re = /<!--[\s\S]*?-->|<\/?([A-Za-z][\w:-]*)([^>]*)>|([^<]+)/g;
+  const stack = [parent];
+  let m;
+  while ((m = re.exec(html))) {
+    if (m[0].startsWith("<!--")) continue;
+    if (m[3] != null) {
+      stack[stack.length - 1].childNodes.push(decode(m[3]));
+      continue;
+    }
+    const tag = m[1];
+    const closing = m[0].startsWith("</");
+    if (closing) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].tagName === tag.toUpperCase()) { stack.length = i; break; }
+      }
+      continue;
+    }
+    const el = new El(tag, doc);
+    const attrRe = /([^\s=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+    let a;
+    const raw = m[2] || "";
+    while ((a = attrRe.exec(raw))) {
+      if (!a[1] || a[1] === "/") continue;
+      el.setAttribute(a[1], decode(a[2] ?? a[3] ?? a[4] ?? ""));
+    }
+    if (el.attrs.class) el.className = el.attrs.class;
+    stack[stack.length - 1].appendChild(el);
+    const selfClose = /\/\s*$/.test(raw) || VOID.has(tag.toLowerCase());
+    if (!selfClose) stack.push(el);
+  }
+}
+
+function makeDocument(html) {
+  const doc = new El("document", null);
+  doc.ownerDocument = doc;
+  doc.documentElement = doc;
+  parseFragment(html.replace(/<!doctype html>/i, ""), doc, doc);
+  doc.querySelector = sel => El.prototype.querySelector.call(doc, sel);
+  doc.querySelectorAll = sel => El.prototype.querySelectorAll.call(doc, sel);
+  doc.getElementById = id => doc.querySelector("#" + id);
+  return doc;
+}
+
+function jsonResponse(body, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  };
+}
+
+function wait(ms) { return new Promise(r => setTimeout(r, ms)); }
+async function flush() { for (let i = 0; i < 12; i++) await wait(0); }
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+const html = fs.readFileSync(path.join(HERE, "ui.html"), "utf8");
+const js = fs.readFileSync(path.join(HERE, "ui.js"), "utf8");
+const css = fs.readFileSync(path.join(HERE, "ui.css"), "utf8");
+
+assert(html.includes("wlImportContinue"), "Continue import control is missing");
+assert(html.includes('id="wlImportMsg"'), "Import status is missing");
+assert(!html.includes("wlGreekBox"), "Greek results should sit beside the clicked title");
+assert(css.includes(".wl-actions"), "Watchlist actions need a wrapping layout");
+assert(js.includes('JSON.stringify({offset:'), "Import must POST an offset");
+assert(js.includes("Forced Greek only") && js.includes("Greek subtitles"), "Greek labels missing");
+assert(js.includes("Greek status unknown") && js.includes("No Greek subtitles"), "none/unknown labels missing");
+assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Dashboard must not persist tokens in web storage");
+
+const intervals = [];
+const timeouts = [];
+const document = makeDocument(html);
+const fetchLog = [];
+let fetchImpl = async () => jsonResponse({});
+
+const sandbox = {
+  document,
+  window: null,
+  location: {hash: "#watchlist"},
+  history: {replaceState() {}},
+  fetch: (...args) => fetchImpl(...args),
+  setInterval: (fn, ms) => { const id = intervals.length + 1; intervals.push(id); return id; },
+  clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = setTimeout(fn, ms); timeouts.push(id); return id; },
+  clearTimeout,
+  confirm: () => true,
+  alert: () => {},
+  Blob: class { constructor() {} },
+  URL: {createObjectURL: () => "blob:x", revokeObjectURL() {}},
+  console,
+};
+sandbox.window = sandbox;
+sandbox.window.open = () => null;
+sandbox.window.addEventListener = () => {};
+vm.createContext(sandbox);
+vm.runInContext(js, sandbox);
+
+const $ = sel => document.querySelector(sel);
+const profile = {id: "srv:ada", name: "Ada", admin: true, can_request: true};
+const items = [
+  {kind: "movie", tmdb: 27205, title: "Inception", year: 2010},
+  {kind: "show", tvdb: 81189, title: "Breaking Bad", year: 2008},
+];
+
+function defaultFetch(handlers) {
+  return async (url, opts = {}) => {
+    const pathName = String(url);
+    const method = (opts.method || "GET").toUpperCase();
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    fetchLog.push({path: pathName, method, body});
+    if (handlers) {
+      const hit = await handlers(pathName, method, body, opts);
+      if (hit) return hit;
+    }
+    if (pathName === "/api/status") return jsonResponse({interval_min: 30, recent: [], updates: {}});
+    if (pathName === "/api/tv-errors") return jsonResponse({logs: [], perf: [], auto_fetches: []});
+    if (pathName === "/api/cleanup") return jsonResponse({pending: [], kept: []});
+    if (pathName === "/api/settings") return jsonResponse({});
+    if (pathName === "/api/tv/watchlist/status") return jsonResponse({password_set: true, jellyfin_configured: true, lookup: true});
+    if (pathName === "/api/tv/watchlist/login" && method === "POST") {
+      return jsonResponse({token: "tok-ada", profile});
+    }
+    if (pathName === "/api/tv/watchlist") return jsonResponse({profile, items});
+    if (pathName === "/api/tv/watchlist/import" && method === "GET") {
+      return jsonResponse({available: true, admin: true, plex_sync_configured: false, reason: ""});
+    }
+    return jsonResponse({});
+  };
+}
+
+async function signIn() {
+  $("#wlUser").value = "ada";
+  $("#wlPass").value = "pw";
+  $("#wlLogin").dispatch("submit");
+  await flush();
+  await wait(20);
+}
+
+fetchImpl = defaultFetch();
+await flush();
+await wait(20);
+await signIn();
+assert($("#wlWho").textContent.includes("Ada"), "Sign-in should show the profile");
+assert($("#wlList").textContent.includes("Inception"), "Watchlist should render saved titles");
+assert($("#wlList").querySelector("[data-wl-req]"), "Request action should remain");
+assert($("#wlList").querySelector("[data-wl-del]"), "Remove action should remain");
+assert($("#wlExport"), "Backup export should remain");
+
+// Import paging, persisted summary, unmatched-only continue, duplicate click block.
+let importCalls = 0;
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "POST") {
+    importCalls++;
+    await wait(30);
+    if (body.offset === 0) {
+      return jsonResponse({added: 0, skipped: 0, unmatched: 1, errors: 0, truncated: true, next_offset: 1, items});
+    }
+    assert(body.offset === 1, "Continue must send next_offset from the previous batch");
+    return jsonResponse({added: 1, skipped: 0, unmatched: 0, errors: 0, truncated: false, next_offset: null, items});
+  }
+});
+$("#wlImport").click();
+$("#wlImport").click();
+await wait(10);
+assert(importCalls === 1, "Duplicate import clicks must be blocked");
+await wait(80);
+await flush();
+assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/watchlist/import" && x.body && x.body.offset === 0),
+  "First import must POST offset 0");
+assert($("#wlImportMsg").textContent.includes("unmatched 1"), "Import summary must survive the watchlist refresh");
+assert(!$("#wlImportContinue").classList.contains("hidden"), "Continue must appear when more titles remain");
+$("#wlImportContinue").click();
+await wait(80);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Imported 1"), "Continue should accumulate imported titles");
+assert($("#wlImportMsg").textContent.includes("unmatched 1"), "Unmatched titles from the first batch must stay in the summary");
+
+// Refresh must not wipe a finished summary.
+await vm.runInContext("loadWatchlist()", sandbox);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Imported 1"), "Later refresh must keep the import summary");
+
+// Failed fresh import after a truncated batch must hide Continue.
+let truncatedReady = false;
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "POST") {
+    if (!truncatedReady && body.offset === 0) {
+      truncatedReady = true;
+      return jsonResponse({added: 0, skipped: 0, unmatched: 1, errors: 0, truncated: true, next_offset: 1, items});
+    }
+    return jsonResponse({error: "Plex import failed"}, 502);
+  }
+});
+$("#wlImport").click();
+await wait(40);
+await flush();
+assert(!$("#wlImportContinue").classList.contains("hidden"), "Truncated batch must show Continue before the retry");
+$("#wlImport").click();
+await wait(40);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Plex import failed"), "A failed fresh import must show the error");
+assert($("#wlImportContinue").classList.contains("hidden"), "A failed fresh import must hide Continue");
+assert($("#wlImportContinue").disabled, "A failed fresh import must disable Continue");
+
+// Late wlShowImport must not replace an import error with Ready.
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "POST") {
+    return jsonResponse({error: "Could not read the Plex watchlist. Retry this batch."}, 502);
+  }
+});
+$("#wlImport").click();
+await wait(40);
+await flush();
+assert($("#wlImportMsg").textContent.includes("Could not read the Plex watchlist"), "Import error must be visible");
+await vm.runInContext("loadWatchlist()", sandbox);
+await flush();
+await wait(20);
+assert($("#wlImportMsg").textContent.includes("Could not read the Plex watchlist"),
+  "A late import status refresh must not overwrite the error with Ready");
+assert(!$("#wlImportMsg").textContent.includes("Ready"), "Ready must not replace the import error");
+
+// Stale import after logout + re-login must not clear the newer session's busy flag.
+let releaseStale, releaseFresh;
+let importWave = 0;
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "POST") {
+    importWave++;
+    if (importWave === 1) {
+      await new Promise(r => { releaseStale = r; });
+      return jsonResponse({added: 1, skipped: 0, unmatched: 0, errors: 0, truncated: false, next_offset: null, items});
+    }
+    await new Promise(r => { releaseFresh = r; });
+    return jsonResponse({added: 2, skipped: 0, unmatched: 0, errors: 0, truncated: false, next_offset: null, items});
+  }
+});
+$("#wlImport").click();
+await wait(10);
+assert(typeof releaseStale === "function", "The first import must still be in flight");
+vm.runInContext("wlClearAuth()", sandbox);
+await signIn();
+$("#wlImport").click();
+await wait(10);
+assert(typeof releaseFresh === "function", "The newer session must start its own import");
+assert(vm.runInContext("wlImportBusy", sandbox) === true, "The newer import must mark the dashboard busy");
+releaseStale();
+await wait(30);
+await flush();
+assert(vm.runInContext("wlImportBusy", sandbox) === true,
+  "A stale import after logout and re-login must not clear busy for the newer import");
+releaseFresh();
+await wait(40);
+await flush();
+assert(vm.runInContext("wlImportBusy", sandbox) === false, "The newer import must clear busy when it finishes");
+
+// Admin-only and sync-disabled status.
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "GET") {
+    return jsonResponse({available: false, admin: false, reason: "Only a Jellyfin administrator can import a Plex watchlist"});
+  }
+});
+vm.runInContext("wlImportHold.totals = null; wlImportHold.text = '';", sandbox);
+await vm.runInContext("wlShowImport()", sandbox);
+assert($("#wlImportMsg").textContent.includes("administrator"), "Non-admin profiles need an import status");
+assert($("#wlImport").disabled, "Import stays blocked for non-admin profiles");
+
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/tv/watchlist/import" && method === "GET") {
+    return jsonResponse({
+      available: false, admin: true, plex_sync_configured: true,
+      reason: "Turn off Plex watchlist sync before importing. Import is blocked while Plex sync is configured.",
+    });
+  }
+});
+await vm.runInContext("wlShowImport()", sandbox);
+assert($("#wlImportMsg").textContent.toLowerCase().includes("sync"), "Sync-disabled import status must be shown");
+
+// Slow movie must not overwrite a newer episode result.
+let releaseMovie;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName.includes("kind=movie")) {
+    await new Promise(r => { releaseMovie = r; });
+    return jsonResponse({found: true, versions: [{label: "Version 1 (mkv)", greek: "full"}]});
+  }
+  if (pathName.includes("kind=show")) {
+    return jsonResponse({
+      found: true,
+      episodes: [
+        {season: 1, episode: 1, title: "Pilot"},
+        {season: 1, episode: 2, title: "Cat's in the Bag"},
+        {season: 2, episode: 1, title: "Seven Thirty-Seven"},
+      ],
+    });
+  }
+  if (pathName.includes("kind=episode") && pathName.includes("episode=1") && pathName.includes("season=1")) {
+    return jsonResponse({found: true, title: "Pilot", versions: [{label: "Version 1 (mkv)", greek: "forced"}]});
+  }
+  if (pathName.includes("kind=episode")) {
+    return jsonResponse({found: true, title: "Other", versions: [
+      {label: "Version 1 (mkv)", greek: "none"},
+      {label: "Version 2 (mp4)", greek: "unknown"},
+    ]});
+  }
+});
+const movieBtn = $("#wlList").querySelector('[data-wl-subs="movie:27205"]');
+const showBtn = $("#wlList").querySelector('[data-wl-subs="show:81189"]');
+movieBtn.click();
+await wait(5);
+showBtn.click();
+await wait(30);
+await flush();
+const showPanel = $("#wlList").querySelector('[data-wl-greek-panel="show:81189"]');
+assert(showPanel && !showPanel.classList.contains("hidden"), "Greek results must open beside the clicked show");
+assert(showPanel.querySelector("[data-wl-season]") && showPanel.querySelector("[data-wl-episode]"),
+  "Large shows need season and episode selects");
+assert(showPanel.textContent.includes("Forced Greek only"), "Forced-only tracks must be labeled");
+releaseMovie();
+await wait(20);
+await flush();
+assert(showPanel.textContent.includes("Forced Greek only"), "A slow movie reply must not overwrite the episode status");
+assert(!showPanel.textContent.includes("Greek subtitles") || showPanel.textContent.includes("Forced Greek only"),
+  "Episode status should remain after the late movie reply");
+
+const episodeSel = showPanel.querySelector("[data-wl-episode]");
+episodeSel.value = "2";
+episodeSel.dispatch("change");
+await wait(20);
+await flush();
+assert(showPanel.textContent.includes("No Greek subtitles"), "Episode changes must refresh Greek status");
+assert(showPanel.textContent.includes("Version 2 (mp4)"), "Each installed version must stay distinct");
+assert(showPanel.textContent.includes("Greek status unknown"), "Unknown must stay distinct from none");
+
+let releaseLate;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName.includes("/api/tv/watchlist/subtitles")) {
+    await new Promise(r => { releaseLate = r; });
+    return jsonResponse({found: true, versions: [{label: "Version 1 (mkv)", greek: "full"}]});
+  }
+});
+await vm.runInContext("loadWatchlist()", sandbox);
+await flush();
+$("#wlList").querySelector('[data-wl-subs="movie:27205"]').click();
+await wait(5);
+vm.runInContext("wlClearAuth()", sandbox);
+releaseLate();
+await wait(20);
+await flush();
+assert(!$("#wlList").textContent.includes("Greek subtitles"), "A late reply after logout must not restore Greek results");
+assert(!$("#wlImportMsg").textContent, "Logout must clear the import summary");
+assert(!$("#wlList").querySelector("[data-wl-greek-panel]:not(.hidden)"), "Logout must clear Greek results");
+
+intervals.forEach(id => clearInterval(id));
+timeouts.forEach(id => clearTimeout(id));
+console.log("dashboard tests OK");

@@ -69,7 +69,7 @@ The alpha uses a new Docker volume, listens on this computer at
 2. Build from this directory and start the alpha.
 
    ```sh
-   docker build -t orama-server:3.0.0-alpha.1 .
+   docker build -t orama-server:3.0.0-alpha.2 .
    docker compose -f compose.alpha.yaml up -d --no-build
    ```
 
@@ -103,8 +103,49 @@ page requires a fresh sign-in.
   a request. Back up the entire data volume separately for settings, Plex
   history and signing certificates.
 - Restricted Jellyfin profiles are excluded from this first version.
-  The existing TV app and its local request history are unchanged. Existing
-  Plex sync rules still run independently if you enable them.
+  The alpha TV client can show saved titles alongside recent TV requests.
+  Older clients keep their local history. Plex sync operates independently.
+
+### Import a Plex watchlist once
+
+1. Back up the destination list with **Export JSON**. Leave the regular Plex
+   account disconnected on this instance. Import is blocked while a normal
+   Plex sync token is configured, even with dry run enabled. A separate
+   production sync instance will still follow its own rules.
+2. Set `ORAMA_IMPORT_PLEX_TOKEN` in the local alpha environment to a token
+   for the source Plex account. Keep the environment file private. Recreate
+   the container with `docker compose -f compose.alpha.yaml up -d --no-build`.
+3. Sign in under **Watchlist** as the unrestricted Jellyfin administrator
+   who will receive the list. Import reads the Plex token owner's own list.
+   Each batch checks up to 50 source entries. Continue until the last batch
+   and check the counts for duplicates, missing IDs and lookup errors.
+   Avoid editing the source during import. Running it again adds missing
+   titles and keeps existing entries. No download requests are submitted.
+4. Remove `ORAMA_IMPORT_PLEX_TOKEN` and recreate the container again with
+   the same command. Verify that import is disabled.
+
+### Check installed Greek subtitles
+
+In **Watchlist**, use the Greek subtitle action on a movie or pick a season
+and episode for a show. Orama reads installed track metadata from Jellyfin
+and reports each version separately. Forced tracks may translate only a few
+lines. An unknown result means the file or its language metadata could not
+be verified. This check does not fetch subtitles or start a download.
+
+### Connect a test TV
+
+The default loopback binding keeps the dashboard on the Docker host. Prefer
+an HTTPS proxy on a trusted network. For an isolated LAN test you can set
+`ORAMA_ALPHA_BIND_IP` to the host's specific LAN address and recreate the
+container. Plain HTTP exposes the administrator password and Jellyfin
+session to anyone able to observe that traffic. Never expose the dashboard
+to the public internet. Use a separate test account and a trusted device.
+
+On the matching TV beta, enter the server address with its port under
+**Settings → Downloads** and use the alpha password. The default alpha
+port is `18789`. The TV uses the current Jellyfin profile for saved titles.
+Use **Save** for later and **Request** only to submit a download request.
+The regular installer does not install these beta packages.
 
 ## Quick start
 

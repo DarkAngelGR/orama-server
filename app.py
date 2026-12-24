@@ -4608,6 +4608,8 @@ def make_handler(syncer, ui_password):
             if p == "/api/tv/queue":
                 return self._send(200, syncer.tv_queue())
             if p == "/api/tv/auto-fetch":
+                if not self._jellyfin_request_gate():
+                    return
                 qs = parse_qs(urlparse(self.path).query)
                 return self._auto_fetch((qs.get("tmdb") or [""])[0], (qs.get("triggerId") or [""])[0], status_only=True)
             if p == "/api/tv/collection":
@@ -4851,11 +4853,15 @@ def make_handler(syncer, ui_password):
                     svc = "Radarr" if kind == "movie" else "Sonarr"
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix=f"{svc}: ")})
             if p == "/api/tv/auto-fetch":
+                if not self._jellyfin_request_gate():
+                    return
                 return self._auto_fetch(body.get("tmdb"), body.get("triggerId"))
             if p in ("/api/tv/request", "/api/tv/search-again"):
                 search_again = p.endswith("/search-again")
                 if search_again and not ui_password:
                     return self._send(403, {"error": "Set a Watchlist Sync password to allow Search again"})
+                if search_again and not self._jellyfin_request_gate():
+                    return
                 kind = body.get("kind")
                 if kind not in ("movie", "show"):
                     return self._send(400, {"error": "kind must be movie or show"})
@@ -4966,6 +4972,20 @@ def make_handler(syncer, ui_password):
             token = watchlist.token_from_headers(self.headers)
             return watchlist.verify_session(token, version=VERSION)
 
+        def _jellyfin_request_gate(self):
+            # Plex TVs send no Jellyfin token. A Jellyfin TV that does must use
+            # an unrestricted profile that is allowed to request titles.
+            if not watchlist.token_from_headers(self.headers):
+                return True
+            try:
+                profile = self._watchlist_profile()
+                if not profile.get("can_request"):
+                    raise watchlist.WatchlistError(403, "This Jellyfin profile cannot request titles")
+            except watchlist.WatchlistError as e:
+                self._watchlist_fail(e)
+                return False
+            return True
+
         def _watchlist_status(self):
             cfg = Config(syncer.settings.all())
             lookup = bool(cfg.radarr.enabled or cfg.sonarr.enabled)
@@ -5073,18 +5093,20 @@ def make_handler(syncer, ui_password):
         def _watchlist_import(self, body):
             try:
                 profile = self._watchlist_profile()
-                cfg = Config(syncer.settings.all())
-                watchlist.require_import(profile, cfg.plex_token)
+                if not syncer.lock.acquire(blocking=False):
+                    raise watchlist.WatchlistError(409, "Wait for the current sync or import to finish")
+                try:
+                    cfg = Config(syncer.settings.all())
+                    watchlist.require_import(profile, cfg.plex_token)
+                    plex = Plex(watchlist.import_plex_token(), syncer.client_id, syncer.state)
+                    result = watchlist.import_plex_watchlist(
+                        syncer.state, profile["id"], plex, body.get("offset", 0))
+                finally:
+                    syncer.lock.release()
             except watchlist.WatchlistError as e:
                 return self._watchlist_fail(e)
-            token = watchlist.import_plex_token()
-            plex = Plex(token, syncer.client_id, syncer.state)
-            try:
-                result = watchlist.import_plex_watchlist(syncer.state, profile["id"], plex)
-            except watchlist.WatchlistError as e:
-                return self._watchlist_fail(e)
-            except Exception as e:
-                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Plex import failed: ")})
+            except sqlite3.Error:
+                return self._send(503, {"error": "Could not save this batch. Check server storage."})
             log.info("Imported Plex watchlist into native list: added %d skipped %d unmatched %d errors %d",
                      result["added"], result["skipped"], result["unmatched"], result["errors"])
             return self._send(200, result)

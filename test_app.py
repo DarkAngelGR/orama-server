@@ -4077,6 +4077,24 @@ def native_watchlist_tests():
         code, kid_subs, _ = wl("/api/tv/watchlist/subtitles?kind=movie&tmdb=27205", token="tok-kid-secret")
         assert code == 403, kid_subs
 
+        # Show lookup uses the scan row; a large episode list still pages fully.
+        jf_hits.clear()
+        series = watchlist.find_library_title(adm, "user-adm", "show", 81189)
+        assert series and series["Id"] == "series-bb" and series["Name"] == "Breaking Bad", series
+        assert not any("Ids=" in path or "MediaSources" in path for method, path in jf_hits if method == "GET"), jf_hits
+
+        # Restricted Jellyfin TVs cannot bypass Search again or auto-fetch.
+        code, denied_search, _ = wl("/api/tv/search-again", {"kind": "movie", "tmdb": 27205}, token="tok-kid-secret")
+        assert code == 403, denied_search
+        code, denied_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "kid-auto"}, token="tok-kid-secret")
+        assert code == 403, denied_auto
+        code, denied_auto_get, _ = wl("/api/tv/auto-fetch?tmdb=27205&triggerId=kid-auto", token="tok-kid-secret")
+        assert code == 403, denied_auto_get
+        code, plex_search, _ = wl("/api/tv/search-again", {"kind": "movie", "tmdb": 27205})
+        assert code != 403, plex_search
+        code, plex_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "plex-auto"})
+        assert code != 403, plex_auto
+
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
         prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
         os.environ["ORAMA_IMPORT_PLEX_TOKEN"] = "import-plex-token"
@@ -4116,8 +4134,15 @@ def native_watchlist_tests():
                 other_base = f"http://127.0.0.1:{other_srv.server_port}"
                 code, first, _ = wl("/api/tv/watchlist/import", {}, token=adm, server=other_base)
                 assert code == 200 and first["added"] == 1 and first["truncated"] is True, first
-                code, second, _ = wl("/api/tv/watchlist/import", {}, token=adm, server=other_base)
+                code, second, _ = wl("/api/tv/watchlist/import", {"offset": first["next_offset"]}, token=adm, server=other_base)
                 assert code == 200 and second["added"] == 1, second
+                with patch.object(app.Plex, "own_watchlist", return_value=[
+                        ("x", "No id", "movie"), ("y", "Found", "movie")]), \
+                     patch.object(app.Plex, "guids", side_effect=[{}, {"tmdb": "70003"}]):
+                    code, part, _ = wl("/api/tv/watchlist/import", {}, token=adm, server=other_base)
+                    assert part["unmatched"] == 1 and part["next_offset"] == 1
+                    code, part, _ = wl("/api/tv/watchlist/import", {"offset": 1}, token=adm, server=other_base)
+                    assert part["added"] == 1 and not part["truncated"]
                 other_srv.shutdown()
             finally:
                 watchlist.IMPORT_PLEX_MAX = old_max
@@ -4148,6 +4173,74 @@ def native_watchlist_tests():
         else:
             os.environ["JELLYFIN_URL"] = prev_jf
 
+def watchlist_library_scan_tests():
+    from unittest.mock import patch
+
+    def pages(rows, total):
+        def fake(token, user_id, params, version, fields=None):
+            start = int(params.get("StartIndex") or 0)
+            limit = int(params.get("Limit") or watchlist.LIBRARY_PAGE)
+            return rows[start:start + limit], total
+        return fake
+
+    movies = [{"Id": f"m{i}", "Name": f"Movie {i}", "ProviderIds": {"Tmdb": str(i)}} for i in range(150)]
+    with patch.object(watchlist, "_jellyfin_items", pages(movies, 0)):
+        found = list(watchlist._scan_library("tok", "user", "Movie", "3.0.0-alpha.2"))
+        assert [row["Id"] for row in found] == [row["Id"] for row in movies], len(found)
+    with patch.object(watchlist, "_jellyfin_items", pages(movies, None)):
+        found = list(watchlist._scan_library("tok", "user", "Movie", "3.0.0-alpha.2"))
+        assert len(found) == 150, len(found)
+
+    old_max = watchlist.LIBRARY_SCAN_MAX
+    watchlist.LIBRARY_SCAN_MAX = 250
+    try:
+        def endless(token, user_id, params, version, fields=None):
+            start = int(params.get("StartIndex") or 0)
+            return [{"Id": f"x{start + i}"} for i in range(watchlist.LIBRARY_PAGE)], 0
+        def endless_omitted(token, user_id, params, version, fields=None):
+            start = int(params.get("StartIndex") or 0)
+            return [{"Id": f"y{start + i}"} for i in range(watchlist.LIBRARY_PAGE)], None
+        with patch.object(watchlist, "_jellyfin_items", endless_omitted):
+            try:
+                list(watchlist._scan_library("tok", "user", "Movie", "3.0.0-alpha.2"))
+                raise AssertionError("omitted TotalRecordCount must still honor LIBRARY_SCAN_MAX")
+            except watchlist.WatchlistError as e:
+                assert e.status == 502 and "Library scan limit reached" in e.message, e.message
+        with patch.object(watchlist, "_jellyfin_items", endless):
+            try:
+                list(watchlist._scan_library("tok", "user", "Movie", "3.0.0-alpha.2"))
+                raise AssertionError("TotalRecordCount 0 must still honor LIBRARY_SCAN_MAX")
+            except watchlist.WatchlistError as e:
+                assert e.status == 502, e.message
+    finally:
+        watchlist.LIBRARY_SCAN_MAX = old_max
+
+    episodes = [{
+        "Id": f"ep-{i}", "Name": f"Episode {i}", "SeriesId": "series-long",
+        "ParentIndexNumber": 1 + (i // 20), "IndexNumber": 1 + (i % 20),
+    } for i in range(450)]
+    with patch.object(watchlist, "_jellyfin_items", pages(episodes, 0)):
+        listed = watchlist.list_library_episodes("tok", "user", "series-long")
+        assert len(listed) == 450, len(listed)
+        assert listed[0]["episode"] == 1 and listed[-1]["id"] == "ep-449", listed[-1]
+
+    with patch.object(watchlist, "_jellyfin_items", return_value=([], 0)):
+        try:
+            watchlist.fetch_item_details("tok", "user", "movie-inc")
+            raise AssertionError("empty item details must fail")
+        except watchlist.WatchlistError as e:
+            assert e.status == 502 and "could not confirm" in e.message, e.message
+    with patch.object(watchlist, "_jellyfin_items", return_value=([{"Id": "other-item", "Name": "Wrong"}], 1)):
+        try:
+            watchlist.fetch_item_details("tok", "user", "movie-inc")
+            raise AssertionError("mismatched item details must fail")
+        except watchlist.WatchlistError as e:
+            assert e.status == 502, e.message
+
+    print("watchlist library scan tests OK")
+
+
+watchlist_library_scan_tests()
 native_watchlist_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])

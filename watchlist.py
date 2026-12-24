@@ -16,10 +16,9 @@ JELLYFIN_TIMEOUT = 5
 JELLYFIN_ITEM_TIMEOUT = 8
 JELLYFIN_MAX_BODY = 256 * 1024
 JELLYFIN_ITEM_MAX_BODY = 1024 * 1024
-IMPORT_PLEX_MAX = 500
+IMPORT_PLEX_MAX = 50
 LIBRARY_PAGE = 100
 LIBRARY_SCAN_MAX = 20000
-EPISODE_MAX = 400
 VERSION_MAX = 12
 NAME_MAX = 128
 PASSWORD_MAX = 256
@@ -459,102 +458,41 @@ def require_import(profile, plex_token):
     return status
 
 
-def _existing_keys(state, profile_id):
-    with state.lock:
-        rows = state.db.execute(
-            "SELECT kind, ext_id FROM native_watchlist WHERE profile=?",
-            (profile_id,),
-        ).fetchall()
-    return {(row[0], row[1]) for row in rows}
-
-
-def _insert_saved(state, profile_id, item):
-    """Insert a new saved title. Existing rows keep their title, year, and added_at."""
-    now = int(time.time())
-    with state.lock, state.db:
-        cur = state.db.execute(
-            "INSERT OR IGNORE INTO native_watchlist (profile, kind, ext_id, title, year, added_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (profile_id, item["kind"], item["ext_id"], item["title"], item["year"], now),
-        )
-        return cur.rowcount > 0
-
-
-def import_plex_watchlist(state, profile_id, plex):
-    """Save Plex owner watchlist titles into one native list. No Arr, cleanup, or other profiles."""
-    added = skipped = unmatched = errors = 0
-    seen = set()
-    truncated = False
-    pending = 0
-    existing = _existing_keys(state, profile_id)
+def import_plex_watchlist(state, profile_id, plex, offset=0):
+    """Page by source position so unresolved titles cannot block the next batch."""
+    if type(offset) is not int or not 0 <= offset < 20000:
+        raise WatchlistError(400, "Invalid import position")
+    items = []
+    skipped = unmatched = errors = 0
+    next_offset = None
     try:
-        rows = plex.own_watchlist()
-        for rk, title, typ in rows:
-            kind = "movie" if typ == "movie" else "show" if typ == "show" else ""
-            if not kind or not rk or rk in seen:
+        for index, (rk, title, kind) in enumerate(plex.own_watchlist()):
+            if index < offset:
+                continue
+            if index >= offset + IMPORT_PLEX_MAX:
+                next_offset = index
+                break
+            if kind not in ("movie", "show") or not rk:
                 skipped += 1
                 continue
-            seen.add(rk)
             try:
                 guids = plex.guids(rk) or {}
             except Exception:
                 errors += 1
-                pending += 1
-                if pending >= IMPORT_PLEX_MAX:
-                    truncated = True
-                    break
                 continue
-            raw_id = guids.get("tmdb") if kind == "movie" else guids.get("tvdb")
-            try:
-                ext_id = int(raw_id)
-            except (TypeError, ValueError):
+            key = "tmdb" if kind == "movie" else "tvdb"
+            if not guids.get(key):
                 unmatched += 1
-                pending += 1
-                if pending >= IMPORT_PLEX_MAX:
-                    truncated = True
-                    break
                 continue
-            if ext_id <= 0 or ext_id > ID_MAX:
-                unmatched += 1
-                pending += 1
-                if pending >= IMPORT_PLEX_MAX:
-                    truncated = True
-                    break
-                continue
-            key = (kind, ext_id)
-            if key in existing:
-                skipped += 1
-                continue
-            pending += 1
-            if pending > IMPORT_PLEX_MAX:
-                truncated = True
-                break
-            item = {
-                "kind": kind,
-                "ext_id": ext_id,
-                "title": str(title or "").strip()[:TITLE_MAX],
-                "year": None,
-            }
-            if _insert_saved(state, profile_id, item):
-                added += 1
-                existing.add(key)
-            else:
-                skipped += 1
-    except WatchlistError:
-        raise
+            items.append({"kind": kind, "title": title, key: guids[key]})
     except Exception:
-        if not seen and added == 0 and skipped == 0 and unmatched == 0:
-            raise WatchlistError(502, "Could not read the Plex watchlist") from None
-        errors += 1
-    return {
-        "ok": True,
-        "added": added,
-        "skipped": skipped,
-        "unmatched": unmatched,
-        "errors": errors,
-        "truncated": truncated,
-        "items": list_items(state, profile_id),
-    }
+        raise WatchlistError(502, "Could not read the Plex watchlist. Retry this batch.") from None
+    # Additive restore preserves existing titles, with one transaction per page.
+    result = restore_list(state, profile_id, {"items": items})
+    result["skipped"] += skipped
+    result.update(unmatched=unmatched + result.pop("invalid"), errors=errors,
+                  truncated=next_offset is not None, next_offset=next_offset)
+    return result
 
 
 def greek_language(value):
@@ -661,37 +599,30 @@ def _jellyfin_items(token, user_id, params, version, fields=None):
     return (rows if isinstance(rows, list) else []), total
 
 
-def _scan_library(token, user_id, include, version):
-    """Paginated ProviderIds scan. Jellyfin 12.4 ignores AnyProviderIdEquals."""
+def _scan_library(token, user_id, include, version, parent=None):
+    """Page through IDs. Jellyfin 12.4 ignores AnyProviderIdEquals."""
     start = 0
-    found = []
-    total = None
     while start < LIBRARY_SCAN_MAX:
-        rows, page_total = _jellyfin_items(token, user_id, {
-            "Recursive": "true",
-            "IncludeItemTypes": include,
-            "StartIndex": start,
-            "Limit": LIBRARY_PAGE,
-            "Fields": "ProviderIds",
-            "SortBy": "SortName",
-            "EnableImages": "false",
-            "EnableUserData": "false",
-            "EnableTotalRecordCount": "true",
-        }, version, fields=None)
-        if page_total is not None:
-            try:
-                total = int(page_total)
-            except (TypeError, ValueError):
-                total = None
+        params = {
+            "Recursive": "true", "IncludeItemTypes": include,
+            "StartIndex": start, "Limit": LIBRARY_PAGE,
+            "SortBy": "SortName", "EnableImages": "false",
+            "EnableUserData": "false", "EnableTotalRecordCount": "true",
+        }
+        if parent:
+            params.update(ParentId=parent, SortBy="ParentIndexNumber,IndexNumber")
+        rows, total = _jellyfin_items(token, user_id, params, version,
+                                      fields=None if parent else "ProviderIds")
         if not rows:
-            break
-        found.extend(row for row in rows if isinstance(row, dict))
+            return
+        yield from (row for row in rows if isinstance(row, dict))
         start += len(rows)
-        if total is not None and start >= total:
-            break
-        if len(rows) < LIBRARY_PAGE:
-            break
-    return found
+        if type(total) is int and total > 0:
+            if start >= total:
+                return
+        elif len(rows) < LIBRARY_PAGE:
+            return
+    raise WatchlistError(502, "Library scan limit reached. Subtitle availability is unknown.")
 
 
 def fetch_item_details(token, user_id, item_id, version="3.0.0-alpha.2"):
@@ -703,39 +634,32 @@ def fetch_item_details(token, user_id, item_id, version="3.0.0-alpha.2"):
     for row in rows:
         if isinstance(row, dict) and str(row.get("Id") or "") == str(item_id):
             return row
-    return rows[0] if rows and isinstance(rows[0], dict) else None
+    raise WatchlistError(502, "Jellyfin could not confirm the selected item")
 
 
 def find_library_title(token, user_id, kind, ext_id, version="3.0.0-alpha.2"):
     include = "Movie" if kind == "movie" else "Series"
     key = "Tmdb" if kind == "movie" else "Tvdb"
-    match_id = None
+    match = None
     for row in _scan_library(token, user_id, include, version):
         if _provider_id(row, key) == str(ext_id) and row.get("Id"):
-            match_id = str(row["Id"])
+            match = row
             break
-    if not match_id:
+    if not match:
         return None
-    return fetch_item_details(token, user_id, match_id, version)
+    # Show callers only need Id and Name from the scan. Movies still need
+    # MediaSources/MediaStreams to classify installed Greek tracks.
+    if kind == "show":
+        return match
+    return fetch_item_details(token, user_id, str(match["Id"]), version)
 
 
 def _episode_rows(token, user_id, series_id, version):
-    rows, _ = _jellyfin_items(token, user_id, {
-        "ParentId": series_id,
-        "Recursive": "true",
-        "IncludeItemTypes": "Episode",
-        "SortBy": "ParentIndexNumber,IndexNumber",
-        "SortOrder": "Ascending",
-        "Limit": EPISODE_MAX,
-        "EnableImages": "false",
-        "EnableUserData": "false",
-    }, version, fields=None)
-    out = []
-    for row in rows:
+    for row in _scan_library(token, user_id, "Episode", version, parent=series_id):
         if not isinstance(row, dict) or not row.get("Id"):
             continue
         series = str(row.get("SeriesId") or row.get("ParentId") or "")
-        if series and series != str(series_id):
+        if series != str(series_id):
             continue
         try:
             season_n = int(row.get("ParentIndexNumber"))
@@ -744,10 +668,7 @@ def _episode_rows(token, user_id, series_id, version):
             continue
         if season_n < 0 or episode_n <= 0:
             continue
-        out.append(row)
-        if len(out) >= EPISODE_MAX:
-            break
-    return out
+        yield row
 
 
 def list_library_episodes(token, user_id, series_id, version="3.0.0-alpha.2"):

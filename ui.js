@@ -850,18 +850,22 @@ async function wlRunImport(offset) {
   const profileId = wlProfileId();
   const res = await wlApi("/api/tv/watchlist/import", {method: "POST", body: JSON.stringify({offset: next})});
   if (generation !== wlGeneration || wlProfileId() !== profileId) {
-    wlImportBusy = false;
     return;
   }
-  if (!res) {
+  if (!res || res.error) {
+    const error = (res && res.error) || "Could not reach Orama Server. Try again.";
+    const prev = (!start && wlImportHold && wlImportHold.profileId === profileId) ? wlImportHold : null;
+    wlImportHold = {
+      profileId,
+      available: prev ? prev.available : true,
+      reason: prev ? (prev.reason || "") : "",
+      text: error,
+      truncated: start ? false : !!(prev && prev.truncated),
+      nextOffset: start ? null : (prev && typeof prev.nextOffset === "number" ? prev.nextOffset : null),
+      totals: start ? null : (prev && prev.totals ? prev.totals : null),
+    };
     wlImportBusy = false;
     wlPaintImport();
-    return;
-  }
-  if (res.error) {
-    wlImportBusy = false;
-    wlPaintImport();
-    $("#wlImportMsg").textContent = res.error;
     return;
   }
   const prev = (!start && wlImportHold && wlImportHold.profileId === profileId && wlImportHold.totals)
@@ -885,7 +889,6 @@ async function wlRunImport(offset) {
   };
   await loadWatchlist();
   if (generation !== wlGeneration || wlProfileId() !== profileId) {
-    wlImportBusy = false;
     return;
   }
   wlImportBusy = false;
