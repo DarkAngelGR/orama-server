@@ -566,6 +566,11 @@ function wlGreekWatch(res, retryAttrs) {
   if (!label && !retry) return "";
   return `<div class="wl-greek-watch">${label ? `<span class="chip ${watchChip(watch.status)}">${esc(label)}</span>` : ""}${retry}</div>`;
 }
+function wlWatchlistTitle(kind, id) {
+  const item = document.querySelector(`[data-wl-item="${kind}:${id}"]`);
+  const strong = item && item.querySelector("strong");
+  return strong ? String(strong.textContent || "").trim() : "";
+}
 function wlBindRetry(panel, payload, refresh) {
   const btn = panel && panel.querySelector("[data-wl-retry]");
   if (!btn) return;
@@ -579,9 +584,10 @@ function wlBindRetry(panel, payload, refresh) {
     btn.disabled = false;
     if (!res) return;
     if (res.error) {
-      const err = panel.querySelector(".wl-greek-retry-msg") || panel;
-      if (err === panel) panel.insertAdjacentHTML("beforeend", `<div class="err wl-greek-retry-msg">${esc(res.error)}</div>`);
-      else err.innerHTML = `<span class="err">${esc(res.error)}</span>`;
+      const live = panel.querySelector(".wl-greek-result") || panel;
+      const err = live.querySelector(".wl-greek-retry-msg");
+      if (err) err.innerHTML = `<span class="err">${esc(res.error)}</span>`;
+      else live.insertAdjacentHTML("beforeend", `<div class="err wl-greek-retry-msg">${esc(res.error)}</div>`);
       return;
     }
     if (refresh) await refresh();
@@ -788,7 +794,7 @@ async function wlGreekEpisode(tvdb, season, episode, episodes) {
   live.innerHTML = `<div class="small">${title}S${esc(season)}E${esc(episode)}</div>` + wlGreekVersions(res)
     + wlGreekWatch(res, "episode:" + tvdb + ":" + season + ":" + episode);
   wlBindRetry(panel, {kind: "episode", tvdb: Number(tvdb), season: Number(season), episode: Number(episode),
-    title: res.title || ""}, () => wlGreekEpisode(tvdb, season, episode, episodes));
+    title: wlWatchlistTitle("show", tvdb) || ""}, () => wlGreekEpisode(tvdb, season, episode, episodes));
   if (episodes) wlBindEpisodePicks(panel, tvdb, episodes);
 }
 function renderWatchlistItems(items) {

@@ -4282,6 +4282,61 @@ def ready_server_tests():
     assert forced["match_score"] < ranked[0]["match_score"]
     pick = ready.pick_auto_candidate(ranked, 65)
     assert pick and pick["provider"] == "subs4free" and pick["forced"] is False, pick
+    adventure = ready.tokenize_release("Adventure.2019.DVDRip.x264-GRP")
+    assert "dv" not in adventure["tokens"] and "dovi" not in adventure["tokens"], adventure
+    dvd = ready.tokenize_release("Movie.2020.DVD.x264-GRP")
+    assert "dv" not in dvd["tokens"], dvd
+    dovi = ready.tokenize_release("Film.2021.2160p.BluRay.DV.x265-GRP")
+    assert "dv" in dovi["tokens"], dovi
+    scope = ready.quality_detail({
+        "MediaSources": [{"MediaStreams": [
+            {"Type": "Video", "Width": 3840, "Height": 1608, "DisplayTitle": "Adventure DVD"},
+        ]}],
+    })
+    assert "2160p" in scope and "HDR" not in scope, scope
+    bazarr_scope = ready.quality_detail(None, {
+        "sceneName": "Adventure.2019.DVDRip.x264-GRP",
+        "path": "/movies/Adventure.2019.DVDRip.x264-GRP.mkv",
+    })
+    assert "HDR" not in bazarr_scope, bazarr_scope
+    for bad in (
+        {"kind": "episode", "tvdb": 81189, "season": True, "episode": 1},
+        {"kind": "episode", "tvdb": 81189, "season": 1, "episode": False},
+        {"kind": "movie", "tmdb": 27205, "year": True},
+        {"kind": "movie", "tmdb": 27205, "year": 1879},
+        {"kind": "movie", "tmdb": 27205, "year": 2101},
+        {"kind": "movie", "tmdb": 27205, "year": 10 ** 20},
+    ):
+        try:
+            ready.parse_retry_body(bad)
+            raise AssertionError(f"retry body must reject {bad}")
+        except watchlist.WatchlistError as e:
+            assert e.status == 400, (bad, e.status, e.message)
+    ok_year = ready.parse_retry_body({"kind": "movie", "tmdb": 27205, "year": 2010})
+    assert ok_year["year"] == 2010, ok_year
+    prev_score = os.environ.get("SUBTITLE_MIN_SCORE")
+    os.environ["SUBTITLE_MIN_SCORE"] = "0"
+    try:
+        with tempfile.TemporaryDirectory() as score_td:
+            score_sy = app.Syncer(score_td)
+            try:
+                assert score_sy.settings.all()["subtitle_min_score"] == 0, score_sy.settings.all()["subtitle_min_score"]
+                assert app.Config(score_sy.settings.all()).subtitle_min_score == 0
+            finally:
+                score_sy.state.db.close()
+    finally:
+        if prev_score is None:
+            os.environ.pop("SUBTITLE_MIN_SCORE", None)
+        else:
+            os.environ["SUBTITLE_MIN_SCORE"] = prev_score
+    with patch.object(ready, "_jellyfin_json", return_value=[{
+        "Id": "user-adm", "Name": "Admin",
+        "Policy": {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True,
+                   "IsAdministrator": True, "MaxParentalRating": None, "BlockedTags": [],
+                   "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []},
+    }]):
+        admin = ready.jellyfin_admin_profile("jf-key")
+        assert admin and admin["user_id"] == "user-adm" and admin["server_id"] == "jellyfin", admin
     web = ready.rank_subtitle_results([
         {"provider": "a", "score": 70, "forced": False, "release": "Show.S01E01.1080p.WEB-DL-NTb"},
         {"provider": "b", "score": 70, "forced": False, "release": "Show.S01E01.720p.HDTV-GRP"},
@@ -4389,6 +4444,21 @@ def ready_server_tests():
                 sy.run_ready_checks(now=now + 120)
                 assert len([n for n in notes if n["event"] == "ready"]) == 1
 
+            ready.enqueue(sy.state, "episode", 81189, season=1, episode=1,
+                          title="Breaking Bad", year=2008, now=now)
+            ep_row = ready.get_watch(sy.state, "episode", 81189, 1, 1)
+            ready._mark_ready(sy, ep_row, "Greek subtitles available", now)
+            ep_notes = [n for n in notes if n["event"] == "ready" and n["dedupe"] == "ready:episode:81189:1:1"]
+            assert ep_notes, notes
+            assert "Breaking Bad" in ep_notes[0]["title"] and "S01E01" in ep_notes[0]["title"], ep_notes[0]
+
+            sy.state.set("ready_history_cursor_radarr", "5")
+            sy.radarr.records = [{"id": 6, "eventType": "downloadFolderImported", "movieId": 99,
+                                  "movie": {"title": "No Tmdb", "year": 2011}}]
+            ready.enqueue_imports(sy, now=now)
+            assert ready.get_watch(sy.state, "movie", 99, -1, -1) is None
+            assert ready.get_watch(sy.state, "movie", 31, -1, -1) is None
+
             # dry_run must not download
             ready.enqueue(sy.state, "movie", 155, title="Dry", max_attempts=4, now=now)
             sy.settings.update({"dry_run": True})
@@ -4402,6 +4472,21 @@ def ready_server_tests():
             assert posted == []
             dry_row = ready.get_watch(sy.state, "movie", 155, -1, -1)
             assert dry_row["attempts"] == 0 and dry_row["status"] == "searching", dry_row
+
+            notes.clear()
+            ready.enqueue(sy.state, "movie", 603, title="Dry Ready", year=1999, now=now)
+            dry_ready = ready.get_watch(sy.state, "movie", 603, -1, -1)
+            ready._mark_ready(sy, dry_ready, "Greek subtitles available", now)
+            dry_ready = ready.get_watch(sy.state, "movie", 603, -1, -1)
+            assert dry_ready["status"] == "ready" and not dry_ready["ready_notified"], dry_ready
+            assert any(n["event"] == "ready" and n["dedupe"] == "ready:movie:603:-1:-1" for n in notes), notes
+            notes.clear()
+            sy.settings.update({"dry_run": False})
+            ready._mark_ready(sy, dry_ready, "Greek subtitles available", now + 1)
+            dry_ready = ready.get_watch(sy.state, "movie", 603, -1, -1)
+            assert dry_ready["ready_notified"], dry_ready
+            assert any(n["event"] == "ready" and n["dedupe"] == "ready:movie:603:-1:-1" for n in notes), notes
+            sy.settings.update({"dry_run": True})
 
             # bounded retries + backoff, then unavailable
             sy.settings.update({"dry_run": False, "subtitle_retry_max": 2})
@@ -4522,9 +4607,30 @@ def ready_server_tests():
             assert code == 403, (code, kid)
             code, listed = call_ready("/api/tv/watchlist/ready", token="tok-adm")
             assert code == 200 and listed["ok"] is True and listed["items"] == [], listed
-            code, missing_bz = call_ready("/api/tv/watchlist/subtitles/retry",
-                                          {"kind": "movie", "tmdb": 42, "title": "No Greek"}, token="tok-adm")
-            assert code == 409, (code, missing_bz)
+            prev_bz_url, prev_bz_key = os.environ.get("BAZARR_URL"), os.environ.get("BAZARR_API_KEY")
+            os.environ.pop("BAZARR_URL", None)
+            os.environ.pop("BAZARR_API_KEY", None)
+            try:
+                code, missing_bz = call_ready("/api/tv/watchlist/subtitles/retry",
+                                              {"kind": "movie", "tmdb": 42, "title": "No Greek"}, token="tok-adm")
+                assert code == 409, (code, missing_bz)
+                assert ready.get_watch(sy.state, "movie", 42, -1, -1) is None
+            finally:
+                if prev_bz_url is None:
+                    os.environ.pop("BAZARR_URL", None)
+                else:
+                    os.environ["BAZARR_URL"] = prev_bz_url
+                if prev_bz_key is None:
+                    os.environ.pop("BAZARR_API_KEY", None)
+                else:
+                    os.environ["BAZARR_API_KEY"] = prev_bz_key
+            code, bad_year = call_ready("/api/tv/watchlist/subtitles/retry",
+                                        {"kind": "movie", "tmdb": 42, "year": True}, token="tok-adm")
+            assert code == 400, (code, bad_year)
+            code, bad_season = call_ready("/api/tv/watchlist/subtitles/retry",
+                                          {"kind": "episode", "tvdb": 81189, "season": True, "episode": 1},
+                                          token="tok-adm")
+            assert code == 400, (code, bad_season)
 
             sy.settings.update({
                 "bazarr_url": "http://localhost:6767", "bazarr_api_key": "bzkey",

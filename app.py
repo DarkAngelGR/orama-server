@@ -195,7 +195,8 @@ class Settings:
         d = {}
         for k, (env_name, default, typ) in FIELDS.items():
             raw = os.environ.get(env_name)
-            d[k] = cast(typ, raw, default) if raw not in (None, "") else default
+            lo = _INT_LO.get(k, 1) if typ is int else None
+            d[k] = cast(typ, raw, default, lo=lo) if raw not in (None, "") else default
         d.update(self._saved())
         # A multi-hundred-digit interval survives in sqlite and then
         # Event.wait() raises OverflowError on the main thread, which exits

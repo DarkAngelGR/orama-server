@@ -24,7 +24,7 @@ STATUSES = ("pending", "searching", "ready", "forced", "unavailable")
 SOURCE_TAGS = ("bluray", "remux", "web-dl", "webdl", "webrip", "hdtv")
 RESOLUTIONS = ("2160p", "1080p", "720p")
 CODECS = ("x265", "hevc", "x264", "av1")
-AUDIO_HDR = ("atmos", "dv", "hdr")
+AUDIO_HDR = ("atmos", "dv", "hdr", "dovi")
 WATCH_COLS = (
     "kind", "ext_id", "season", "episode", "title", "year", "arr_id", "status",
     "attempts", "max_attempts", "next_retry_at", "last_checked_at", "matched_release",
@@ -72,6 +72,15 @@ def _norm_text(*parts):
     return text.lower()
 
 
+def _release_has_tag(compact, raw, tag):
+    """True when tag appears as a whole token, not as a substring of another word."""
+    needle = re.escape(str(tag or "").lower())
+    if not needle:
+        return False
+    pat = re.compile(rf"(?<![a-z0-9]){needle}(?![a-z0-9])")
+    return bool(pat.search(compact) or pat.search(raw))
+
+
 def tokenize_release(scene_name="", media_path=""):
     """Release group, source, resolution, codec, and audio/HDR tokens."""
     raw = _norm_text(scene_name, media_path)
@@ -83,9 +92,17 @@ def tokenize_release(scene_name="", media_path=""):
         needle = "webdl" if tag in ("web-dl", "webdl") else tag
         if needle in compact or tag in raw:
             tokens.add("webdl" if tag in ("web-dl", "webdl") else tag)
-    for tag in RESOLUTIONS + CODECS + AUDIO_HDR:
+    for tag in RESOLUTIONS + CODECS:
         if tag in compact or tag in raw:
             tokens.add(tag)
+    for tag in AUDIO_HDR:
+        if _release_has_tag(compact, raw, tag):
+            tokens.add(tag)
+    if (_release_has_tag(compact, raw, "dovi")
+            or _release_has_tag(compact, raw, "dolby.vision")
+            or "dolby vision" in raw):
+        tokens.add("dv")
+        tokens.add("dovi")
     group = ""
     stem = compact.rsplit(".", 1)[0] if compact.endswith((".mkv", ".mp4", ".avi", ".m4v")) else compact
     if "-" in stem:
@@ -231,26 +248,29 @@ def enqueue(state, kind, ext_id, *, season=-1, episode=-1, title="", year=None, 
     max_attempts = clamp_retry_max(max_attempts)
     if kind == "movie":
         season, episode = -1, -1
-    existing = get_watch(state, kind, ext_id, season, episode)
-    if existing:
-        if existing["status"] == "ready":
-            return existing
-        with state.lock, state.db:
-            state.db.execute(
-                "UPDATE subtitle_watch SET title=COALESCE(NULLIF(?, ''), title), "
-                "year=COALESCE(?, year), arr_id=COALESCE(?, arr_id), max_attempts=?, "
-                "updated_at=? WHERE kind=? AND ext_id=? AND season=? AND episode=?",
-                (title or "", year, arr_id, max_attempts, now, kind, int(ext_id), int(season), int(episode)),
-            )
-        return get_watch(state, kind, ext_id, season, episode)
+    kind, ext_id, season, episode = kind, int(ext_id), int(season), int(episode)
+    select = (
+        "SELECT " + ", ".join(WATCH_COLS) + " FROM subtitle_watch "
+        "WHERE kind=? AND ext_id=? AND season=? AND episode=?"
+    )
     with state.lock, state.db:
+        existing = _row_dict(state.db.execute(select, (kind, ext_id, season, episode)).fetchone())
+        if existing and existing["status"] == "ready":
+            return existing
         state.db.execute(
             "INSERT INTO subtitle_watch (" + ", ".join(WATCH_COLS) + ") "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (kind, int(ext_id), int(season), int(episode), title or "", year, arr_id, status,
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(kind, ext_id, season, episode) DO UPDATE SET "
+            "title=COALESCE(NULLIF(excluded.title, ''), subtitle_watch.title), "
+            "year=COALESCE(excluded.year, subtitle_watch.year), "
+            "arr_id=COALESCE(excluded.arr_id, subtitle_watch.arr_id), "
+            "max_attempts=excluded.max_attempts, "
+            "updated_at=excluded.updated_at "
+            "WHERE subtitle_watch.status != 'ready'",
+            (kind, ext_id, season, episode, title or "", year, arr_id, status,
              0, max_attempts, now, 0, "", "", "", 0, now, now),
         )
-    return get_watch(state, kind, ext_id, season, episode)
+        return _row_dict(state.db.execute(select, (kind, ext_id, season, episode)).fetchone())
 
 
 def update_watch(state, kind, ext_id, season, episode, **fields):
@@ -409,7 +429,7 @@ def jellyfin_admin_profile(api_key, version="3.1.0-alpha.1"):
         if not isinstance(user, dict):
             continue
         try:
-            profile = watchlist.profile_from_user(user)
+            profile = watchlist.profile_from_user(user, fallback_server="jellyfin")
         except watchlist.WatchlistError:
             continue
         if profile.get("admin"):
@@ -443,9 +463,13 @@ def quality_detail(item=None, bazarr_row=None):
             height = int(video.get("Height") or 0)
         except (TypeError, ValueError):
             height = 0
-        if height >= 2000:
+        try:
+            width = int(video.get("Width") or 0)
+        except (TypeError, ValueError):
+            width = 0
+        if width >= 3800 or height >= 2000:
             parts.append("2160p")
-        elif height >= 1000:
+        elif width >= 1900 or height >= 1000:
             parts.append("1080p")
         elif height >= 700:
             parts.append("720p")
@@ -469,7 +493,7 @@ def quality_detail(item=None, bazarr_row=None):
             if res in tokens:
                 parts.append(res)
                 break
-        if "hdr" in tokens or "dv" in tokens:
+        if "hdr" in tokens or "dv" in tokens or "dovi" in tokens:
             parts.append("HDR")
         if "atmos" in tokens:
             parts.append("Dolby Atmos")
@@ -579,7 +603,7 @@ def enqueue_imports(syncer, cfg=None, now=None):
         try:
             for rec in _history_since(syncer, radarr, "ready_history_cursor_radarr"):
                 movie = rec.get("movie") if isinstance(rec.get("movie"), dict) else {}
-                tmdb = movie.get("tmdbId") or rec.get("movieId")
+                tmdb = movie.get("tmdbId")
                 if not tmdb:
                     continue
                 enqueue(syncer.state, "movie", int(tmdb), title=movie.get("title") or "",
@@ -732,10 +756,13 @@ def _mark_ready(syncer, row, detail, now):
     key = f"ready:{row['kind']}:{row['ext_id']}:{row['season']}:{row['episode']}"
     current = get_watch(syncer.state, row["kind"], row["ext_id"], row["season"], row["episode"])
     if current and not current.get("ready_notified"):
-        syncer.notify("ready", row.get("title") or name, year=row.get("year"),
+        syncer.notify("ready", name, year=row.get("year"),
                       detail=detail or "Greek subtitles available", dedupe=key)
-        update_watch(syncer.state, row["kind"], row["ext_id"], row["season"], row["episode"],
-                     ready_notified=1)
+        import app as appmod
+        cfg = appmod.Config(syncer.settings.all())
+        if not cfg.dry_run:
+            update_watch(syncer.state, row["kind"], row["ext_id"], row["season"], row["episode"],
+                         ready_notified=1)
     return get_watch(syncer.state, row["kind"], row["ext_id"], row["season"], row["episode"])
 
 
@@ -827,6 +854,14 @@ def process_watch_row(syncer, row, cfg=None, now=None, token=None, profile=None,
 
 
 def run_ready_checks(syncer, now=None):
+    lock = getattr(syncer, "tv_write_lock", None)
+    if lock is None:
+        return _run_ready_checks(syncer, now=now)
+    with lock:
+        return _run_ready_checks(syncer, now=now)
+
+
+def _run_ready_checks(syncer, now=None):
     import app as appmod
     cfg = appmod.Config(syncer.settings.all())
     now = int(time.time() if now is None else now)
@@ -860,9 +895,12 @@ def parse_retry_body(body):
         raise watchlist.WatchlistError(400, "TMDB (movie) or TVDB (show) id needed")
     season = episode = -1
     if kind == "episode":
+        raw_season, raw_episode = body.get("season"), body.get("episode")
+        if isinstance(raw_season, bool) or isinstance(raw_episode, bool):
+            raise watchlist.WatchlistError(400, "season and episode needed")
         try:
-            season = int(body.get("season"))
-            episode = int(body.get("episode"))
+            season = int(raw_season)
+            episode = int(raw_episode)
         except (TypeError, ValueError):
             raise watchlist.WatchlistError(400, "season and episode needed") from None
         if season < 0 or episode <= 0 or season > 999 or episode > 9999:
@@ -872,15 +910,27 @@ def parse_retry_body(body):
     if year in (None, ""):
         year = None
     else:
+        if isinstance(year, bool):
+            raise watchlist.WatchlistError(400, "bad year")
         try:
             year = int(str(year))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise watchlist.WatchlistError(400, "bad year") from None
+        if year < 1880 or year > 2100:
+            raise watchlist.WatchlistError(400, "bad year")
     return {"kind": kind, "ext_id": ext_id, key: ext_id, "season": season, "episode": episode,
             "title": title, "year": year}
 
 
 def retry_now(syncer, token, profile, body, version="3.1.0-alpha.1"):
+    lock = getattr(syncer, "tv_write_lock", None)
+    if lock is None:
+        return _retry_now(syncer, token, profile, body, version=version)
+    with lock:
+        return _retry_now(syncer, token, profile, body, version=version)
+
+
+def _retry_now(syncer, token, profile, body, version="3.1.0-alpha.1"):
     import app as appmod
     cfg = appmod.Config(syncer.settings.all())
     item = parse_retry_body(body)
@@ -899,13 +949,13 @@ def retry_now(syncer, token, profile, body, version="3.1.0-alpha.1"):
     versions = availability.get("versions") or []
     codes = [v.get("greek") for v in versions if isinstance(v, dict)]
     already = any(c == "full" for c in codes)
-    watch = enqueue(
-        syncer.state, item["kind"], item["ext_id"],
-        season=item["season"], episode=item["episode"],
-        title=item["title"] or availability.get("title") or "",
-        year=item["year"], max_attempts=getattr(cfg, "subtitle_retry_max", 4), now=now,
-    )
     if already:
+        watch = enqueue(
+            syncer.state, item["kind"], item["ext_id"],
+            season=item["season"], episode=item["episode"],
+            title=item["title"] or availability.get("title") or "",
+            year=item["year"], max_attempts=getattr(cfg, "subtitle_retry_max", 4), now=now,
+        )
         detail = quality_detail(None, None)
         try:
             checked = jellyfin_greek(token, profile, item["kind"], item["ext_id"],
@@ -918,6 +968,12 @@ def retry_now(syncer, token, profile, body, version="3.1.0-alpha.1"):
                 "watch": watch, "downloaded": False}
     if not (cfg.bazarr_url and cfg.bazarr_key):
         raise watchlist.WatchlistError(409, "Bazarr isn't set up in watchlist-sync")
+    watch = enqueue(
+        syncer.state, item["kind"], item["ext_id"],
+        season=item["season"], episode=item["episode"],
+        title=item["title"] or availability.get("title") or "",
+        year=item["year"], max_attempts=getattr(cfg, "subtitle_retry_max", 4), now=now,
+    )
     downloaded = False
     dry = bool(cfg.dry_run)
     try:
@@ -932,7 +988,7 @@ def retry_now(syncer, token, profile, body, version="3.1.0-alpha.1"):
                 pass
         result = _search_and_download(syncer, cfg, watch, scene, path, dry_run=dry)
         downloaded = bool(result.get("downloaded"))
-        attempts = int(watch.get("attempts") or 0) + 1
+        attempts = int(watch.get("attempts") or 0) + (0 if dry else 1)
         update_watch(
             syncer.state, watch["kind"], watch["ext_id"], watch["season"], watch["episode"],
             status="searching", attempts=attempts, next_retry_at=now + 60,

@@ -169,6 +169,23 @@ class El {
   }
   closest() { return null; }
   scrollIntoView() {}
+  insertAdjacentHTML(position, html) {
+    const holder = new El("div", this.ownerDocument);
+    parseFragment(String(html ?? ""), holder, this.ownerDocument);
+    const nodes = [...holder.childNodes];
+    if (position === "afterbegin") {
+      nodes.reverse().forEach(n => {
+        if (n instanceof El && n.parentNode) n.parentNode.removeChild(n);
+        if (n instanceof El) n.parentNode = this;
+        this.childNodes.unshift(n);
+      });
+      return;
+    }
+    nodes.forEach(n => {
+      if (n instanceof El) this.appendChild(n);
+      else this.childNodes.push(n);
+    });
+  }
 }
 
 function matchSimple(el, simple) {
@@ -628,6 +645,55 @@ await wait(20);
 await flush();
 assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/watchlist/subtitles/retry"),
   "Retry button must POST the watchlist retry endpoint");
+
+// Show retry must keep the series title, and changing episode must clear the retry error.
+let showRetryTitle = null;
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName.includes("/api/tv/watchlist/subtitles/retry") && method === "POST") {
+    showRetryTitle = body && body.title;
+    assert(body.kind === "episode" && body.tvdb === 81189, "Show retry must send the selected episode");
+    return jsonResponse({error: "Bazarr isn't set up in watchlist-sync"}, 409);
+  }
+  if (pathName.includes("kind=show")) {
+    return jsonResponse({
+      found: true,
+      episodes: [
+        {season: 1, episode: 1, title: "Pilot"},
+        {season: 1, episode: 2, title: "Cat's in the Bag"},
+      ],
+    });
+  }
+  if (pathName.includes("kind=episode") && pathName.includes("episode=1")) {
+    return jsonResponse({found: true, title: "Pilot", versions: [{label: "Version 1 (mkv)", greek: "forced"}]});
+  }
+  if (pathName.includes("kind=episode")) {
+    return jsonResponse({found: true, title: "Cat's in the Bag", versions: [{label: "Version 1 (mkv)", greek: "none"}]});
+  }
+});
+$("#wlList").querySelector('[data-wl-subs="show:81189"]').click();
+await wait(20);
+await flush();
+const retryShowPanel = $("#wlList").querySelector('[data-wl-greek-panel="show:81189"]');
+assert(retryShowPanel && retryShowPanel.textContent.includes("Retry Greek subtitles"),
+  "Forced-only show episode needs a retry button");
+retryShowPanel.querySelector("[data-wl-retry]").click();
+await wait(20);
+await flush();
+assert(showRetryTitle === "Breaking Bad", "Episode retry must send the show title, not the episode name");
+assert(retryShowPanel.textContent.includes("Bazarr isn't set up in watchlist-sync"),
+  "Show retry error must be visible");
+const retryLive = retryShowPanel.querySelector(".wl-greek-result");
+assert(retryLive && retryLive.querySelector(".wl-greek-retry-msg"),
+  "Show retry error must render inside the live episode result");
+const retryEpisodeSel = retryShowPanel.querySelector("[data-wl-episode]");
+retryEpisodeSel.value = "2";
+retryEpisodeSel.dispatch("change");
+await wait(20);
+await flush();
+assert(!retryShowPanel.textContent.includes("Bazarr isn't set up in watchlist-sync"),
+  "Changing episode must clear the previous retry error");
+assert(retryShowPanel.textContent.includes("No Greek subtitles"),
+  "Episode change after a retry error must still refresh Greek status");
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
