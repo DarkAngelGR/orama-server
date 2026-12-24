@@ -5,7 +5,6 @@ The profile key is the verified server id plus user id, never a display name.
 Save and remove only touch this list. An explicit request is a separate call.
 """
 import json
-import logging
 import os
 import re
 import time
@@ -13,11 +12,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-log = logging.getLogger("orama-server")
-
 JELLYFIN_TIMEOUT = 5
 JELLYFIN_MAX_BODY = 256 * 1024
-TOKEN_MAX = 256
 NAME_MAX = 128
 PASSWORD_MAX = 256
 TITLE_MAX = 200
@@ -80,7 +76,7 @@ def token_from_headers(headers):
     for name in TOKEN_HEADERS:
         value = (headers.get(name) or "").strip()
         if value:
-            return value[:TOKEN_MAX]
+            return value
     auth = headers.get("Authorization") or ""
     if auth.lower().startswith("mediabrowser "):
         match = re.search(r'Token="([^"]{1,256})"', auth, re.I)
@@ -116,7 +112,7 @@ def jellyfin_call(method, path, *, token=None, body=None, version="3.0.0-alpha.1
     url = base + path
     headers = {
         "Accept": "application/json",
-        "X-Emby-Authorization": _auth_header(token, version),
+        "Authorization": _auth_header(token, version),
         "User-Agent": "Orama Server",
     }
     data = None
@@ -188,22 +184,19 @@ def profile_from_user(user, fallback_server=""):
 
 
 def _is_restricted(policy):
-    if policy.get("MaxParentalRating") not in (None, ""):
+    # Jellyfin omits null ratings. Require explicit access flags and empty
+    # restriction lists before showing an unfiltered external catalog.
+    if (policy.get("IsDisabled") is not False or policy.get("EnableAllFolders") is not True
+            or policy.get("MaxParentalRating") is not None
+            or policy.get("EnableMediaPlayback", True) is not True):
         return True
-    tags = policy.get("BlockedTags")
-    if isinstance(tags, list) and any(str(t).strip() for t in tags):
-        return True
-    blocked = policy.get("BlockUnratedItems")
-    if isinstance(blocked, list) and blocked:
-        return True
-    if policy.get("EnableAllFolders") is False:
-        return True
-    return False
+    return any(policy.get(key) != [] for key in
+               ("AllowedTags", "BlockedTags", "BlockUnratedItems", "BlockedMediaFolders"))
 
 
 def verify_session(token, version="3.0.0-alpha.1"):
     token = (token or "").strip()
-    if not token or len(token) > TOKEN_MAX:
+    if not re.fullmatch(r"[a-zA-Z0-9._~-]{1,256}", token):
         raise WatchlistError(401, "Jellyfin session required")
     user = jellyfin_call("GET", "/Users/Me", token=token, version=version)
     return profile_from_user(user)
@@ -224,7 +217,7 @@ def login(username, password, version="3.0.0-alpha.1"):
         version=version,
     )
     token = str(result.get("AccessToken") or "").strip()
-    if not token or len(token) > TOKEN_MAX:
+    if not re.fullmatch(r"[a-zA-Z0-9._~-]{1,256}", token):
         raise WatchlistError(401, "Jellyfin sign-in failed")
     user = result.get("User") if isinstance(result.get("User"), dict) else {}
     server_id = str(result.get("ServerId") or user.get("ServerId") or "").strip()
@@ -252,19 +245,15 @@ def require_feature(ui_password):
         raise WatchlistError(503, "Jellyfin is not configured")
 
 
-def parse_item(body, *, require_kind=True):
+def parse_item(body):
     if not isinstance(body, dict):
         raise WatchlistError(400, "expected a JSON object")
     kind = body.get("kind")
-    if require_kind and kind not in ("movie", "show"):
-        raise WatchlistError(400, "kind must be movie or show")
     if kind not in ("movie", "show"):
         raise WatchlistError(400, "kind must be movie or show")
     key = "tmdb" if kind == "movie" else "tvdb"
-    try:
-        ext_id = int(body.get(key) or 0)
-    except (TypeError, ValueError):
-        ext_id = 0
+    raw_id = str(body.get(key, ""))
+    ext_id = int(raw_id) if re.fullmatch(r"[0-9]{1,10}", raw_id) else 0
     if ext_id <= 0 or ext_id > ID_MAX:
         raise WatchlistError(400, "TMDB (movie) or TVDB (show) id needed")
     title = str(body.get("title") or "").strip()[:TITLE_MAX]
@@ -273,7 +262,7 @@ def parse_item(body, *, require_kind=True):
         year = None
     else:
         try:
-            year = int(year)
+            year = int(str(year))
         except (TypeError, ValueError):
             raise WatchlistError(400, "bad year") from None
         if year < 1870 or year > 2100:
@@ -388,15 +377,16 @@ def restore_list(state, profile_id, body):
             dupes += 1
             continue
         seen.add(key)
+        stamp = raw.get("added_at")
+        item["added_at"] = stamp if type(stamp) is int and 0 < stamp <= int(time.time()) else int(time.time())
         parsed.append(item)
-    now = int(time.time())
     added = 0
     with state.lock, state.db:
         for item in parsed:
             cur = state.db.execute(
                 "INSERT OR IGNORE INTO native_watchlist (profile, kind, ext_id, title, year, added_at) "
                 "VALUES (?,?,?,?,?,?)",
-                (profile_id, item["kind"], item["ext_id"], item["title"], item["year"], now),
+                (profile_id, item["kind"], item["ext_id"], item["title"], item["year"], item["added_at"]),
             )
             if cur.rowcount:
                 added += 1
@@ -408,7 +398,3 @@ def restore_list(state, profile_id, body):
         "invalid": invalid,
         "items": list_items(state, profile_id),
     }
-
-
-def session_payload(profile):
-    return {"ok": True, "profile": _public_profile(profile), "items": None}

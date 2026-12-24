@@ -434,7 +434,7 @@ async function wlApi(path, opts={}) {
   if (wlToken && path.startsWith("/api/tv/watchlist")) headers["X-Emby-Token"] = wlToken;
   try {
     const r = await fetch(path, {...opts, headers});
-    const data = await r.json();
+    const data = await r.json().catch(() => ({error: "Unexpected server response (" + r.status + ")"}));
     if (generation !== wlGeneration) return null;
     if (wlToken && (r.status === 401 || r.status === 403)) {
       wlClearAuth();
@@ -501,15 +501,19 @@ function renderWatchlistItems(items) {
           <div class="small muted">${x.year ? esc(x.year) : ""}</div></div>
           <div class="hide-sm muted">${x.kind === "show" ? "Show" : "Movie"}</div>
           <div class="muted">${esc(id)}</div>
-          <div>${req}<button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button></div></div>`;
+          <div>${req}<button class="link" type="button" data-wl-del="${esc(x.kind)}:${esc(id)}">Remove</button>
+            <div class="small muted" role="status"></div></div></div>`;
       }).join("")
     : `<span class="muted small">Nothing saved yet.</span>`;
-  $("#wlList").querySelectorAll("[data-wl-del]").forEach(b => b.onclick = () => wlRemove(b.dataset.wlDel));
-  $("#wlList").querySelectorAll("[data-wl-req]").forEach(b => b.onclick = () => wlRequest(b.dataset.wlReq));
+  $("#wlList").querySelectorAll("[data-wl-del],[data-wl-req]").forEach(b => {
+    b.onclick = () => wlListAction(b);
+  });
 }
+let wlLoad = 0;
 async function loadWatchlist() {
+  const load = ++wlLoad;
   const st = await wlApi("/api/tv/watchlist/status");
-  if (!st) return;
+  if (!st || load !== wlLoad) return;
   if (st.error) {
     $("#wlGate").classList.remove("hidden");
     $("#wlGate").textContent = st.error;
@@ -519,7 +523,7 @@ async function loadWatchlist() {
   renderWatchlistAuth();
   if (!wlToken) return;
   const data = await wlApi("/api/tv/watchlist");
-  if (!data) return;
+  if (!data || load !== wlLoad) return;
   if (data.error) {
     $("#wlIoMsg").textContent = data.error;
     $("#wlLoginMsg").textContent = data.error;
@@ -529,30 +533,33 @@ async function loadWatchlist() {
   renderWatchlistAuth();
   renderWatchlistItems(data.items);
 }
-async function wlSave(kind, extId, title) {
-  const body = {kind, title: title || ""};
+async function wlSave(kind, extId, title, year) {
+  const body = {kind, title: title || "", year};
   if (kind === "movie") body.tmdb = Number(extId); else body.tvdb = Number(extId);
   const res = await wlApi("/api/tv/watchlist", {method: "POST", body: JSON.stringify(body)});
   if (!res) return;
   $("#wlFindMsg").textContent = res.error || (res.item && res.item.created === false ? "Already on this list." : "Saved.");
   if (!res.error) loadWatchlist();
 }
-async function wlRemove(key) {
-  const [kind, id] = key.split(":");
-  const body = {kind};
-  if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
-  const res = await wlApi("/api/tv/watchlist/remove", {method: "POST", body: JSON.stringify(body)});
+async function wlListAction(button) {
+  const remove = !!button.dataset.wlDel;
+  const [kind, id] = (button.dataset.wlDel || button.dataset.wlReq).split(":");
+  const body = {kind, [kind === "movie" ? "tmdb" : "tvdb"]: Number(id)};
+  const buttons = button.parentElement.querySelectorAll("button");
+  const message = button.parentElement.querySelector('[role="status"]');
+  buttons.forEach(b => b.disabled = true);
+  message.textContent = remove ? "Removing…" : "Requesting…";
+  const path = "/api/tv/watchlist/" + (remove ? "remove" : "request");
+  const res = await wlApi(path, {method: "POST", body: JSON.stringify(body)});
+  buttons.forEach(b => b.disabled = false);
   if (!res) return;
-  $("#wlFindMsg").textContent = res.error || "Removed.";
-  if (!res.error) loadWatchlist();
-}
-async function wlRequest(key) {
-  const [kind, id] = key.split(":");
-  const body = {kind};
-  if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
-  const res = await wlApi("/api/tv/watchlist/request", {method: "POST", body: JSON.stringify(body)});
-  if (!res) return;
-  $("#wlFindMsg").textContent = res.error || ("Request: " + (res.status || "done"));
+  if (res.error) message.textContent = res.error;
+  else if (remove) {
+    message.textContent = "Removed.";
+    loadWatchlist();
+  } else {
+    message.textContent = res.status === "dry-run" ? "Dry run. Nothing added." : (res.status || "Requested");
+  }
 }
 $("#wlLogin").onsubmit = async e => {
   e.preventDefault();
@@ -565,8 +572,8 @@ $("#wlLogin").onsubmit = async e => {
   submit.disabled = true;
   $("#wlPass").value = "";
   const res = await wlApi("/api/tv/watchlist/login", {method: "POST", body: JSON.stringify({username, password})});
-  if (!res) return;
   submit.disabled = false;
+  if (!res) return;
   if (res.error || !res.token) { msg.textContent = res.error || "Sign-in failed."; return; }
   wlGeneration++;
   wlToken = res.token;
@@ -585,17 +592,17 @@ $("#wlSearch").onclick = async () => {
   if (res.error) { $("#wlFindMsg").textContent = res.error; return; }
   const items = res.items || [];
   $("#wlSearchBox").innerHTML = items.length
-    ? items.map(x => {
+    ? items.map((x, index) => {
         const id = kind === "movie" ? x.tmdb : x.tvdb;
         return `<div class="rowitem"><div><strong>${esc(x.title)}</strong><div class="small muted">${esc(x.year || "")}</div></div>
           <div class="hide-sm muted">${esc(x.status || "")}</div>
           <div class="muted">${esc(id)}</div>
-          <div><button class="link" type="button" data-wl-save="${esc(kind)}:${esc(id)}:${esc(x.title || "")}">Save</button></div></div>`;
+          <div><button class="link" type="button" data-wl-save="${index}">Save</button></div></div>`;
       }).join("")
     : `<span class="muted small">No matches. Save by id if you already know it.</span>`;
   $("#wlSearchBox").querySelectorAll("[data-wl-save]").forEach(b => b.onclick = () => {
-    const [k, id, ...rest] = b.dataset.wlSave.split(":");
-    wlSave(k, id, rest.join(":"));
+    const x = items[Number(b.dataset.wlSave)];
+    wlSave(kind, kind === "movie" ? x.tmdb : x.tvdb, x.title, x.year);
   });
   $("#wlFindMsg").textContent = "";
 };

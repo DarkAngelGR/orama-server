@@ -3700,7 +3700,8 @@ def native_watchlist_tests():
     import sqlite3
     from http.server import BaseHTTPRequestHandler
 
-    OPEN_POLICY = {"IsDisabled": False, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": []}
+    OPEN_POLICY = {"IsDisabled": False, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": [],
+                   "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []}
     jf_users = {
         "ada": {"password": "pw-ada-secret", "token": "tok-ada-secret",
                 "user": {"Id": "user-ada", "ServerId": "srv-home", "Name": "Ada", "Policy": dict(OPEN_POLICY)}},
@@ -3745,6 +3746,8 @@ def native_watchlist_tests():
 
         def do_POST(self):
             jf_hits.append(("POST", self.path))
+            if not self.headers.get("Authorization", "").startswith("MediaBrowser "):
+                return self._send(400, {"error": "Jellyfin client identity required"})
             if self.path.rstrip("/") != "/Users/AuthenticateByName":
                 return self._send(404, {"error": "no"})
             body = self._read()
@@ -3865,7 +3868,8 @@ def native_watchlist_tests():
 
         # Validation
         for bad in ({"kind": "book", "tmdb": 1}, {"kind": "movie"}, {"kind": "show", "tvdb": -1},
-                    {"kind": "movie", "tmdb": 1, "year": 12}):
+                    {"kind": "movie", "tmdb": 1, "year": 12}, {"kind": "movie", "tmdb": 1.5},
+                    {"kind": "movie", "tmdb": True}):
             code, body, _ = wl("/api/tv/watchlist", bad, token=token)
             assert code == 400, (bad, code, body)
 
@@ -3897,6 +3901,13 @@ def native_watchlist_tests():
                 assert code == 403, (user, path, code, body)
                 assert "WWW-Authenticate" not in hdrs
 
+        for unsafe in ({"IsDisabled": False}, {**OPEN_POLICY, "AllowedTags": ["Kids"]},
+                       {**OPEN_POLICY, "BlockedMediaFolders": ["films"]}):
+            token_user["tok-ada-secret"]["Policy"] = unsafe
+            code, _, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 27205}, token=token)
+            assert code == 403
+        token_user["tok-ada-secret"]["Policy"] = OPEN_POLICY
+
         # Remove has no Arr/Plex side effects.
         calls.clear()
         code, removed, _ = wl("/api/tv/watchlist/remove", {"kind": "show", "tvdb": 81189}, token=token)
@@ -3911,17 +3922,26 @@ def native_watchlist_tests():
         assert not [c for c in calls if c[0] == "POST" and str(c[1]).endswith("/movie")]
         s.settings.update({"dry_run": False})
 
+        assert ("radarr", 27205, -1) not in s.state.cleanup_keeps()
+        code, result, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 18382}, token=token)
+        assert code == 200 and result["status"] == "added", result
+        assert ("radarr", 18382, -1) in s.state.cleanup_keeps()
+        s.state.cleanup_unkeep("radarr", 18382)
+        code, result, _ = wl("/api/tv/watchlist/request", {"kind": "movie", "tmdb": 18382}, token=token)
+        assert result["status"] == "already-there" and ("radarr", 18382, -1) in s.state.cleanup_keeps()
+
         # Export / additive restore in one shot; existing rows stay.
         code, exported, _ = wl("/api/tv/watchlist/export", token=token)
         assert code == 200 and exported["kind"] == "orama-watchlist" and exported["profile"] == "srv-home:user-ada"
         code, restored, _ = wl("/api/tv/watchlist/restore", {
             "items": exported["items"] + [
-                {"kind": "movie", "tmdb": 438631, "title": "Dune"},
+                {"kind": "movie", "tmdb": 438631, "title": "Dune", "added_at": 1234},
                 {"kind": "movie", "tmdb": "nope"},
                 {"kind": "show", "tvdb": 81189, "title": "Breaking Bad"},
             ]
         }, token=token)
         assert code == 200 and restored["added"] == 2 and restored["invalid"] == 1, restored
+        assert restored["items"][-1]["added_at"] == 1234
         ids = {(x["kind"], x.get("tmdb") or x.get("tvdb")) for x in restored["items"]}
         assert ("movie", 27205) in ids and ("movie", 438631) in ids and ("show", 81189) in ids
         code, again, _ = wl("/api/tv/watchlist/restore", {"items": [{"kind": "movie", "tmdb": 27205}]}, token=token)

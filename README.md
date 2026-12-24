@@ -94,7 +94,9 @@ page requires a fresh sign-in.
   the ID and title directly. Search needs Radarr for movies or Sonarr for
   shows. Saving and removing titles only changes this profile's list.
 - **Request** explicitly asks the corresponding service for the title.
-  Leave dry run enabled to preview the request without adding it.
+  Leave dry run enabled to preview the request without adding it. A real
+  Jellyfin request puts the title on **Cleanup → Keep** because Plex watch
+  history cannot report Jellyfin viewing. An administrator can remove it.
 - **Export JSON** downloads this list. **Restore JSON** adds missing entries
   to the signed-in profile and keeps the existing ones. Neither action runs
   a request. Back up the entire data volume separately for settings, Plex

@@ -1868,7 +1868,15 @@ class Syncer:
             if now - row["warned_at"] < grace:
                 continue
             try:
-                if self._cleanup_delete(cand, cfg):
+                # A Jellyfin request may have put this title on Keep after
+                # we read Plex activity. Serialize the final check with requests.
+                with self.tv_write_lock:
+                    keeps = self.state.cleanup_keeps()
+                    if key in keeps or (key[0], key[1], -1) in keeps:
+                        self.state.cleanup_drop_pending(*key)
+                        continue
+                    removed = self._cleanup_delete(cand, cfg)
+                if removed:
                     deleted.append(cand)
                     freed += int(cand.get("size") or 0)
                     if not cfg.dry_run:
@@ -3107,6 +3115,16 @@ class Syncer:
         with self.cache_lock:
             self._person_cache_put(cache, cache_key, result, pid)
         return result
+
+    def jellyfin_request(self, kind, ext_id, user):
+        # Plex viewing history cannot tell us when a Jellyfin viewer is
+        # finished. Use the existing, visible Keep list until an admin opts out.
+        with self.tv_write_lock:
+            cfg = Config(self.settings.all())
+            result = self.tv_request(kind, ext_id, user, cfg=cfg)
+            if not cfg.dry_run and result.get("status") in ("added", "already-there"):
+                self.state.cleanup_keep("radarr" if kind == "movie" else "sonarr", ext_id)
+            return result
 
     def tv_request(self, kind, ext_id, user="", *, cfg=None, arr=None, root=None):
         """Add a movie to Radarr or a show to Sonarr, the way a watchlist add
@@ -5019,7 +5037,7 @@ def make_handler(syncer, ui_password):
             # Tag the Arr add with the verified Jellyfin name; the list itself stays keyed by id.
             user = re.sub(r"[^\w .@-]", "", profile.get("name") or "")[:40].strip()
             try:
-                return self._send(200, syncer.tv_request(kind, ext_id, user))
+                return self._send(200, syncer.jellyfin_request(kind, ext_id, user))
             except LookupError as e:
                 return self._send(409, {"error": str(e)})
             except (requests.RequestException, ArrError, RuntimeError) as e:
