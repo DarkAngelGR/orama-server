@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlencode, urlparse
 
+import ready
+
 JELLYFIN_TIMEOUT = 5
 JELLYFIN_ITEM_TIMEOUT = 8
 JELLYFIN_MAX_BODY = 256 * 1024
@@ -713,6 +715,13 @@ def parse_subtitle_query(qs):
             raise WatchlistError(400, "season and episode needed")
         kind = "episode"
     return {"kind": kind, "ext_id": ext_id, key: ext_id, "season": season, "episode": episode}
+
+
+def attach_watch(state, query, result):
+    """Include the subtitle_watch row for a movie or episode check, if one exists."""
+    payload = dict(result or {})
+    payload["watch"] = ready.watch_for_query(state, query) if state is not None else None
+    return payload
 
 
 def greek_availability(token, profile, query, version="3.0.0-alpha.2"):

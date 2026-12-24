@@ -2516,6 +2516,8 @@ def notify_tests():
     assert head == "Downloaded: Breaking Bad (2008)" and body == "2 episodes"
     head, body = app.notification_text("failed", "Nope", detail="Download stalled")
     assert head == "Failed: Nope" and body == "Download stalled"
+    head, body = app.notification_text("ready", "Inception", 2010, detail="2160p HDR · Dolby Atmos · Greek subtitles available")
+    assert head == "Ready: Inception (2010)" and "Greek subtitles available" in body
     one = app.group_imports([{
         "eventType": "downloadFolderImported", "seriesId": 1,
         "series": {"title": "Breaking Bad", "year": 2008, "tvdbId": 81189},
@@ -4167,8 +4169,9 @@ def native_watchlist_tests():
         assert "Import Plex watchlist" in ui and "Greek" in ui
         assert "localStorage" not in ui and "sessionStorage" not in ui
         with open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8") as f:
-            assert "watchlist.py" in f.read()
-        assert app.VERSION == "3.0.0-alpha.2"
+            copied = f.read()
+        assert "watchlist.py" in copied and "ready.py" in copied
+        assert app.VERSION == "3.1.0-alpha.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -4250,6 +4253,353 @@ def watchlist_library_scan_tests():
 
 watchlist_library_scan_tests()
 native_watchlist_tests()
+
+
+def ready_server_tests():
+    import base64 as b64
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest.mock import patch
+    import ready
+
+    ranked = ready.rank_subtitle_results([
+        {"provider": "opensubtitles", "score": 80, "forced": False,
+         "release": "Inception.2010.1080p.WEB-DL.x264-OTHER"},
+        {"provider": "subs4free", "score": 78, "forced": False,
+         "release": "Inception.2010.2160p.BluRay.x265-GRP"},
+        {"provider": "forcedsrc", "score": 99, "forced": True,
+         "release": "Inception.2010.2160p.BluRay.x265-GRP"},
+        {"provider": "low", "score": 40, "forced": False,
+         "release": "Inception.2010.2160p.BluRay.x265-GRP"},
+    ], scene_name="Inception.2010.2160p.BluRay.x265-GRP")
+    assert ranked[0]["provider"] == "subs4free", ranked
+    assert "Release group" in ranked[0]["match_reason"] and "2160p" in ranked[0]["match_reason"], ranked[0]
+    assert ranked[0]["score"] == 78
+    forced = next(x for x in ranked if x["provider"] == "forcedsrc")
+    assert forced["match_score"] < ranked[0]["match_score"]
+    pick = ready.pick_auto_candidate(ranked, 65)
+    assert pick and pick["provider"] == "subs4free" and pick["forced"] is False, pick
+    web = ready.rank_subtitle_results([
+        {"provider": "a", "score": 70, "forced": False, "release": "Show.S01E01.1080p.WEB-DL-NTb"},
+        {"provider": "b", "score": 70, "forced": False, "release": "Show.S01E01.720p.HDTV-GRP"},
+    ], scene_name="Show.S01E01.1080p.WEB-DL-NTb")
+    assert web[0]["provider"] == "a" and ("WEB-DL" in web[0]["match_reason"] or "1080p" in web[0]["match_reason"]), web
+
+    with tempfile.TemporaryDirectory() as td:
+        sy = app.Syncer(td)
+        try:
+            sy.settings.update({
+                "plex_token": "",
+                "radarr_url": "http://localhost:7878", "radarr_api_key": "rk",
+                "sonarr_url": "http://localhost:8989", "sonarr_api_key": "sk",
+                "bazarr_url": "http://localhost:6767", "bazarr_api_key": "bzkey",
+                "dry_run": False, "subtitle_retries": True, "subtitle_retry_max": 4,
+                "subtitle_min_score": 65, "notify_ready": True,
+                "ntfy_url": "https://ntfy.example/house",
+                "jellyfin_api_key": "jf-secret-key-31",
+            })
+            pub = sy.settings.public()
+            assert "jellyfin_api_key" not in pub and pub["jellyfin_api_key_set"] is True
+            assert "jf-secret-key-31" not in json.dumps(pub)
+            assert "jellyfin_api_key" in app.SECRETS
+            assert "jf-secret-key-31" in sy.all_secrets()
+            skipped = sy._run_once()
+            assert skipped.get("skipped") and "Sign in with Plex" in skipped["skipped"], skipped
+
+            notes = []
+            def watch_notify(event, title, year=None, who="", detail="", poster="", dedupe=None):
+                notes.append({"event": event, "title": title, "detail": detail, "dedupe": dedupe})
+                return app.Syncer.notify(sy, event, title, year=year, who=who, detail=detail,
+                                         poster=poster, dedupe=dedupe)
+            sy.notify = watch_notify
+
+            class Hist:
+                def __init__(self, records):
+                    self.records = records
+                def get(self, path, **params):
+                    assert path == "/history"
+                    return {"records": list(self.records)}
+                def find(self, tmdb, imdb=""):
+                    return {"id": 31, "tmdbId": 27205, "title": "Inception"}
+
+            movie_rec = {"id": 5, "eventType": "downloadFolderImported", "movieId": 31,
+                         "movie": {"title": "Inception", "year": 2010, "tmdbId": 27205}}
+            sy.radarr = Hist([])
+            sy.sonarr = None
+            sy.state.set("ready_history_cursor_radarr", "4")
+            sy.radarr.records = [movie_rec]
+            posted = []
+            greek_ready = {"on": False}
+
+            def fake_get(url, params=None, headers=None, timeout=None):
+                if url.endswith("/api/movies"):
+                    status_subs = ([{"code2": "el", "forced": False}] if greek_ready["on"]
+                                   else [])
+                    missing = [] if greek_ready["on"] else [{"code2": "el", "forced": False}]
+                    return Resp(body={"data": [{
+                        "radarrId": 31, "sceneName": "Inception.2010.2160p.BluRay.x265-GRP",
+                        "path": "/movies/Inception.2010.2160p.BluRay.x265-GRP.mkv",
+                        "subtitles": status_subs, "missing_subtitles": missing,
+                        "audio_language": ["eng"],
+                    }]})
+                if url.endswith("/api/providers/movies"):
+                    return Resp(body={"data": [
+                        {"provider": "opensubtitles", "language": "el", "hearing_impaired": "False",
+                         "forced": "True", "score": 99, "release_info": ["Inception.2010.2160p.BluRay.x265-GRP"],
+                         "subtitle": "FORCED", "original_format": "False"},
+                        {"provider": "subs4free", "language": "el", "hearing_impaired": "False",
+                         "forced": "False", "score": 88, "release_info": ["Inception.2010.2160p.BluRay.x265-GRP"],
+                         "subtitle": "FULL", "original_format": "False"},
+                    ]})
+                raise AssertionError(url)
+
+            def fake_post(url, data=None, headers=None, timeout=None, **kw):
+                posted.append(dict(data or {}))
+                greek_ready["on"] = True
+                return Resp(204, body=None, content=b"")
+
+            def fake_req(self, method, url, params=None, **kw):
+                if url.endswith("/movie"):
+                    return Resp(body=[{"id": 31, "tmdbId": 27205, "title": "Inception"}])
+                return Resp(body=[])
+
+            now = 1_700_000_000
+            with patch.object(app.requests, "get", fake_get), \
+                 patch.object(app.requests, "post", fake_post), \
+                 patch.object(requests.Session, "request", fake_req), \
+                 patch.object(ready, "jellyfin_admin_profile", return_value=None):
+                sy.run_ready_checks(now=now)
+                row = ready.get_watch(sy.state, "movie", 27205, -1, -1)
+                assert row and row["status"] == "searching" and row["attempts"] == 1, row
+                assert row["matched_release"] == "Inception.2010.2160p.BluRay.x265-GRP", row
+                assert posted and posted[0]["subtitle"] == "FULL" and posted[0]["forced"] == "False", posted
+                sy.run_ready_checks(now=now + 30)
+                row = ready.get_watch(sy.state, "movie", 27205, -1, -1)
+                assert row["attempts"] == 1, row
+                sy.run_ready_checks(now=now + 60)
+                row = ready.get_watch(sy.state, "movie", 27205, -1, -1)
+                assert row["status"] == "ready", row
+                assert "Greek subtitles available" in (row["detail"] or ""), row
+                ready_notes = [n for n in notes if n["event"] == "ready"]
+                assert len(ready_notes) == 1, notes
+                assert ready_notes[0]["dedupe"] == "ready:movie:27205:-1:-1"
+                sy.run_ready_checks(now=now + 120)
+                assert len([n for n in notes if n["event"] == "ready"]) == 1
+
+            # dry_run must not download
+            ready.enqueue(sy.state, "movie", 155, title="Dry", max_attempts=4, now=now)
+            sy.settings.update({"dry_run": True})
+            posted.clear()
+            greek_ready["on"] = False
+            with patch.object(app.requests, "get", fake_get), \
+                 patch.object(app.requests, "post", fake_post), \
+                 patch.object(requests.Session, "request", fake_req), \
+                 patch.object(ready, "jellyfin_admin_profile", return_value=None):
+                sy.run_ready_checks(now=now + 200)
+            assert posted == []
+            dry_row = ready.get_watch(sy.state, "movie", 155, -1, -1)
+            assert dry_row["attempts"] == 0 and dry_row["status"] == "searching", dry_row
+
+            # bounded retries + backoff, then unavailable
+            sy.settings.update({"dry_run": False, "subtitle_retry_max": 2})
+            ready.enqueue(sy.state, "movie", 999, title="Nope", max_attempts=2, now=now)
+            def empty_get(url, params=None, headers=None, timeout=None):
+                if url.endswith("/api/movies"):
+                    return Resp(body={"data": [{"radarrId": 31, "sceneName": "Nope.2020.1080p.WEB-DL-GRP",
+                                                "subtitles": [], "missing_subtitles": [{"code2": "el"}]}]})
+                if url.endswith("/api/providers/movies"):
+                    return Resp(body={"data": [
+                        {"provider": "opensubtitles", "language": "el", "forced": "True", "score": 99,
+                         "release_info": ["Nope.2020.1080p.WEB-DL-GRP"], "subtitle": "F",
+                         "hearing_impaired": "False", "original_format": "False"},
+                    ]})
+                raise AssertionError(url)
+            def find_movie(self, tmdb, imdb=""):
+                return {"id": 31, "tmdbId": tmdb, "title": "Nope"}
+            with patch.object(app.requests, "get", empty_get), \
+                 patch.object(app.requests, "post", fake_post), \
+                 patch.object(requests.Session, "request", fake_req), \
+                 patch.object(app.Arr, "find", find_movie), \
+                 patch.object(ready, "jellyfin_admin_profile", return_value=None):
+                sy.run_ready_checks(now=now + 300)
+                miss = ready.get_watch(sy.state, "movie", 999, -1, -1)
+                assert miss["attempts"] == 1 and miss["status"] == "searching", miss
+                assert miss["next_retry_at"] == now + 300 + 900, miss
+                sy.run_ready_checks(now=now + 300 + 10)
+                miss = ready.get_watch(sy.state, "movie", 999, -1, -1)
+                assert miss["attempts"] == 1, miss
+                sy.run_ready_checks(now=now + 300 + 900)
+                miss = ready.get_watch(sy.state, "movie", 999, -1, -1)
+                assert miss["attempts"] == 2 and miss["status"] == "unavailable", miss
+            assert posted == []
+        finally:
+            sy.state.db.close()
+
+    OPEN_POLICY = {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True,
+                   "MaxParentalRating": None, "BlockedTags": [], "AllowedTags": [],
+                   "BlockUnratedItems": [], "BlockedMediaFolders": []}
+    users = {
+        "tok-adm": {"Id": "user-adm", "ServerId": "srv-home", "Name": "Admin",
+                    "Policy": {**OPEN_POLICY, "IsAdministrator": True}},
+        "tok-kid": {"Id": "user-kid", "ServerId": "srv-home", "Name": "Kid",
+                    "Policy": {**OPEN_POLICY, "MaxParentalRating": 7}},
+    }
+    movie = {"Id": "movie-none", "Name": "No Greek", "Type": "Movie", "ProviderIds": {"Tmdb": "42"},
+             "MediaSources": [{"Id": "v1", "Container": "mkv",
+                               "MediaStreams": [{"Type": "Video", "Height": 2160, "VideoRange": "HDR"},
+                                                {"Type": "Audio", "DisplayTitle": "Dolby Atmos"},
+                                                {"Type": "Subtitle", "Language": "eng"}]}]}
+
+    class Jellyfin(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+        def _send(self, code, obj):
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            tok = (self.headers.get("X-Emby-Token") or "").strip()
+            auth = self.headers.get("Authorization") or ""
+            if not tok and 'Token="' in auth:
+                tok = auth.split('Token="', 1)[1].split('"', 1)[0]
+            if parsed.path.rstrip("/") == "/Users":
+                if tok != "jf-secret-key-31":
+                    return self._send(401, {"error": "bad"})
+                return self._send(200, list(users.values()))
+            user = users.get(tok) or (users["tok-adm"] if tok == "jf-secret-key-31" else None)
+            if parsed.path.rstrip("/") == "/Users/Me":
+                return self._send(200, user) if user else self._send(401, {"error": "bad"})
+            if parsed.path.rstrip("/") != "/Items" or not user:
+                return self._send(401 if not user else 404, {"error": "no"})
+            qs = urllib.parse.parse_qs(parsed.query)
+            ids = (qs.get("Ids") or [""])[0]
+            if ids:
+                hit = [movie] if movie["Id"] == ids else []
+                return self._send(200, {"Items": hit, "TotalRecordCount": len(hit)})
+            return self._send(200, {"Items": [movie], "TotalRecordCount": 1})
+
+    jf = ThreadingHTTPServer(("127.0.0.1", 0), Jellyfin)
+    threading.Thread(target=jf.serve_forever, daemon=True).start()
+    prev_jf = os.environ.get("JELLYFIN_URL")
+    os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf.server_port}"
+    with tempfile.TemporaryDirectory() as td:
+        sy = app.Syncer(td)
+        pw = "ready-ui-secret"
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(sy, pw))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        basic = {"Authorization": "Basic " + b64.b64encode(("tv:" + pw).encode()).decode(),
+                 "Content-Type": "application/json"}
+
+        def call_ready(path, body=None, token=None):
+            hdrs = dict(basic)
+            if token:
+                hdrs["X-Emby-Token"] = token
+            data = json.dumps(body).encode() if body is not None else None
+            req = urllib.request.Request(base + path, method="POST" if body is not None else "GET",
+                                         data=data, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                raw = e.read()
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except Exception:
+                    parsed = {"error": raw.decode() if raw else ""}
+                return e.code, parsed
+
+        try:
+            code, kid = call_ready("/api/tv/watchlist/subtitles/retry",
+                                   {"kind": "movie", "tmdb": 42}, token="tok-kid")
+            assert code == 403, (code, kid)
+            code, listed = call_ready("/api/tv/watchlist/ready", token="tok-adm")
+            assert code == 200 and listed["ok"] is True and listed["items"] == [], listed
+            code, missing_bz = call_ready("/api/tv/watchlist/subtitles/retry",
+                                          {"kind": "movie", "tmdb": 42, "title": "No Greek"}, token="tok-adm")
+            assert code == 409, (code, missing_bz)
+
+            sy.settings.update({
+                "bazarr_url": "http://localhost:6767", "bazarr_api_key": "bzkey",
+                "radarr_url": "http://localhost:7878", "radarr_api_key": "rk",
+                "dry_run": False, "jellyfin_api_key": "jf-secret-key-31",
+            })
+            posted = []
+            def fake_get(url, params=None, headers=None, timeout=None):
+                if "/api/movies" in url and "/providers/" not in url:
+                    return Resp(body={"data": [{"radarrId": 7, "sceneName": "No.Greek.2020.2160p.WEB-DL-GRP",
+                                                "subtitles": [], "missing_subtitles": [{"code2": "el"}]}]})
+                if url.endswith("/api/providers/movies"):
+                    return Resp(body={"data": [
+                        {"provider": "subs4free", "language": "el", "forced": "False", "score": 90,
+                         "release_info": ["No.Greek.2020.2160p.WEB-DL-GRP"], "subtitle": "FULL",
+                         "hearing_impaired": "False", "original_format": "False"},
+                    ]})
+                raise AssertionError(url)
+            def fake_post(url, data=None, headers=None, timeout=None, **kw):
+                posted.append(dict(data or {}))
+                return Resp(204, body=None, content=b"")
+            def fake_req(self, method, url, params=None, **kw):
+                if url.endswith("/movie"):
+                    return Resp(body=[{"id": 7, "tmdbId": 42, "title": "No Greek"}])
+                return Resp(body=[])
+            with patch.object(app.requests, "get", fake_get), \
+                 patch.object(app.requests, "post", fake_post), \
+                 patch.object(requests.Session, "request", fake_req):
+                code, retried = call_ready("/api/tv/watchlist/subtitles/retry",
+                                           {"kind": "movie", "tmdb": 42, "title": "No Greek", "year": 2020},
+                                           token="tok-adm")
+            assert code == 200 and retried["ok"] is True, retried
+            assert retried.get("downloaded") is True and posted and posted[0]["subtitle"] == "FULL", retried
+            assert retried["watch"]["matched_release"] == "No.Greek.2020.2160p.WEB-DL-GRP", retried
+            code, greek = call_ready("/api/tv/watchlist/subtitles?kind=movie&tmdb=42", token="tok-adm")
+            assert code == 200 and greek.get("watch") and greek["watch"]["kind"] == "movie", greek
+            code, listed = call_ready("/api/tv/watchlist/ready", token="tok-adm")
+            assert code == 200 and any(x["ext_id"] == 42 for x in listed["items"]), listed
+
+            # Jellyfin API key verification marks ready and notifies once.
+            movie["MediaSources"][0]["MediaStreams"].append(
+                {"Type": "Subtitle", "Language": "ell", "IsForced": False})
+            notes = []
+            orig_notify = sy.notify
+            def capture(event, title, year=None, who="", detail="", poster="", dedupe=None):
+                notes.append((event, title, detail, dedupe))
+                return orig_notify(event, title, year=year, who=who, detail=detail, poster=poster, dedupe=dedupe)
+            sy.notify = capture
+            sy.settings.update({"ntfy_url": "https://ntfy.example/house", "notify_ready": True, "dry_run": True})
+            with patch.object(app.requests, "get", fake_get), \
+                 patch.object(requests.Session, "request", fake_req):
+                ready.update_watch(sy.state, "movie", 42, -1, -1, status="searching", next_retry_at=0)
+                sy.run_ready_checks(now=int(time.time()) + 5)
+            row = ready.get_watch(sy.state, "movie", 42, -1, -1)
+            assert row["status"] == "ready", row
+            assert "2160p" in row["detail"] and "Dolby Atmos" in row["detail"], row
+            assert any(n[0] == "ready" and n[3] == "ready:movie:42:-1:-1" for n in notes), notes
+        finally:
+            srv.shutdown()
+            jf.shutdown()
+            sy.state.db.close()
+            if prev_jf is None:
+                os.environ.pop("JELLYFIN_URL", None)
+            else:
+                os.environ["JELLYFIN_URL"] = prev_jf
+
+    ui = ui_source()
+    assert 'name="notify_ready"' in ui and 'name="subtitle_retries"' in ui
+    assert 'name="subtitle_retry_max"' in ui and 'name="subtitle_min_score"' in ui
+    assert 'name="jellyfin_api_key"' in ui
+    assert "Retry Greek subtitles" in ui
+    print("ready server tests OK")
+
+
+ready_server_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

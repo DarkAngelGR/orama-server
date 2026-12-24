@@ -226,6 +226,16 @@
         <div class="row"><label>API key</label><input type="password" name="bazarr_api_key"></div>
         <div class="row"><label></label><div><button type="button" data-test="bazarr">Test</button></div></div>
         <div class="testline" id="test-bazarr"></div>
+        <div class="row"><label></label><div class="checks">
+          <label><input type="checkbox" name="subtitle_retries"> Automatic Greek subtitle retries</label>
+        </div></div>
+        <div class="row"><label>Max retries</label><input type="number" min="1" max="10" name="subtitle_retry_max"></div>
+        <div class="row"><label>Min match score</label><input type="number" min="0" max="100" name="subtitle_min_score"></div>
+      </fieldset>
+      <fieldset>
+        <legend>Jellyfin <span class="muted small">optional Ready checks</span></legend>
+        <div class="row"><label>API key</label><input type="password" name="jellyfin_api_key" placeholder="Dashboard, API Keys"></div>
+        <div class="row"><label></label><div class="muted small">Optional. Lets Orama confirm Greek tracks in Jellyfin after a download. Leave blank to keep the saved key.</div></div>
       </fieldset>
       <fieldset>
         <legend>TMDB <span class="muted small">optional</span></legend>
@@ -279,6 +289,7 @@
           <label><input type="checkbox" name="notify_downloaded"> Downloaded</label>
           <label><input type="checkbox" name="notify_failed"> Failed</label>
           <label><input type="checkbox" name="notify_cleanup"> Cleanup</label>
+          <label><input type="checkbox" name="notify_ready"> Notify Ready</label>
         </div></div>
       </fieldset>
       <fieldset id="updater-settings">

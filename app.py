@@ -47,6 +47,7 @@ from urllib.parse import unquote, urlencode, urlparse, parse_qs
 import requests
 
 import watchlist
+import ready
 
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +56,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.0.0-alpha.2"
+VERSION = "3.1.0-alpha.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -118,6 +119,11 @@ FIELDS = {
     "notify_downloaded": ("NOTIFY_DOWNLOADED", True, bool),
     "notify_failed": ("NOTIFY_FAILED", True, bool),
     "notify_cleanup": ("NOTIFY_CLEANUP", True, bool),
+    "notify_ready": ("NOTIFY_READY", True, bool),
+    "subtitle_retries": ("SUBTITLE_RETRIES", True, bool),
+    "subtitle_retry_max": ("SUBTITLE_RETRY_MAX", 4, int),
+    "subtitle_min_score": ("SUBTITLE_MIN_SCORE", 65, int),
+    "jellyfin_api_key": ("JELLYFIN_API_KEY", "", str),
     # How many sync intervals before /health/full calls the last success stale.
     "health_stale_factor": ("HEALTH_STALE_FACTOR", 3, int),
     # Disk cleanup is separate from the database maintain() job. Every rule starts off.
@@ -137,7 +143,7 @@ FIELDS = {
     "github_repo": ("GITHUB_REPO", "DarkAngelGR/orama", str),
 }
 SECRETS = ("plex_token", "sonarr_api_key", "radarr_api_key", "bazarr_api_key", "tmdb_api_key",
-           "ntfy_token", "discord_webhook", "github_token")
+           "ntfy_token", "discord_webhook", "github_token", "jellyfin_api_key")
 # Upper bounds for saved integers. A huge interval breaks the main-thread wait.
 _INT_HI = {
     "interval_min": 10080,
@@ -145,6 +151,12 @@ _INT_HI = {
     "cleanup_watched_days": 3650,
     "cleanup_unplayed_days": 3650,
     "cleanup_grace_days": 90,
+    "subtitle_retry_max": 10,
+    "subtitle_min_score": 100,
+}
+_INT_LO = {
+    "subtitle_retry_max": 1,
+    "subtitle_min_score": 0,
 }
 _FLOAT_LO = {"check_hours": 0.25}
 _FLOAT_HI = {"check_hours": 168}
@@ -161,7 +173,7 @@ def cast(typ, v, default=None, hi=None, lo=None):
         except (ValueError, TypeError, OverflowError):
             return default if default is not None else (1 if typ is int else 0.0)
         if typ is int:
-            n = max(1, n)
+            n = max(1 if lo is None else lo, n)
         elif lo is not None:
             n = max(lo, n)
         return min(n, hi) if hi is not None else n
@@ -190,7 +202,10 @@ class Settings:
         # the process. Docker restarts and crashes the same way.
         for key, hi in _INT_HI.items():
             if key in d:
-                d[key] = cast(int, d[key], FIELDS[key][1], hi)
+                d[key] = cast(int, d[key], FIELDS[key][1], hi, _INT_LO.get(key))
+        for key, lo in _INT_LO.items():
+            if key in d and key not in _INT_HI:
+                d[key] = cast(int, d[key], FIELDS[key][1], None, lo)
         for key, lo in _FLOAT_LO.items():
             if key in d:
                 d[key] = cast(float, d[key], FIELDS[key][1], _FLOAT_HI.get(key), lo)
@@ -206,7 +221,7 @@ class Settings:
             if k in SECRETS and v in (None, "") and k != "plex_token":
                 continue  # blank secret in the form = keep the existing one
             hi = _INT_HI.get(k, _FLOAT_HI.get(k))
-            saved[k] = cast(FIELDS[k][2], v, FIELDS[k][1], hi, _FLOAT_LO.get(k))
+            saved[k] = cast(FIELDS[k][2], v, FIELDS[k][1], hi, _INT_LO.get(k, _FLOAT_LO.get(k)))
         self.state.set("settings", json.dumps(saved))
 
     def public(self):
@@ -257,6 +272,11 @@ class Config:
         self.notify_downloaded = s["notify_downloaded"]
         self.notify_failed = s["notify_failed"]
         self.notify_cleanup = s["notify_cleanup"]
+        self.notify_ready = s["notify_ready"]
+        self.subtitle_retries = s["subtitle_retries"]
+        self.subtitle_retry_max = s["subtitle_retry_max"]
+        self.subtitle_min_score = s["subtitle_min_score"]
+        self.jellyfin_api_key = s["jellyfin_api_key"]
         self.health_stale_factor = s["health_stale_factor"]
         self.cleanup_watched = s["cleanup_watched"]
         self.cleanup_watched_days = s["cleanup_watched_days"]
@@ -321,6 +341,7 @@ class State:
                     "title TEXT, year INTEGER, added_at INTEGER NOT NULL, "
                     "PRIMARY KEY (profile, kind, ext_id))"
                 )
+                ready.ensure_table(self.db)
 
     def get(self, k, default=None):
         with self.lock:
@@ -2140,6 +2161,9 @@ class Syncer:
                  len(summary["added_series"]), len(summary["added_movies"]), len(summary["errors"]))
         return summary
 
+    def run_ready_checks(self, now=None):
+        return ready.run_ready_checks(self, now=now)
+
     def _record_sync_health(self, summary, now=None):
         """Remember the last finished cycle for /health/full. A skipped setup is not a cycle."""
         if not isinstance(summary, dict) or summary.get("skipped"):
@@ -3441,7 +3465,15 @@ class Syncer:
                           "original_format": str(x.get("original_format") or "False"),
                           "provider": x.get("provider") or "", "subtitle": x.get("subtitle") or ""},
             })
-        results.sort(key=lambda x: -x["score"])
+        scene_name = media_path = ""
+        try:
+            arr_id = target.get("radarrid") if kind == "movie" else target.get("episodeid")
+            media = ready.fetch_bazarr_media(cfg, kind, arr_id) if arr_id else None
+            if media:
+                scene_name, media_path = ready._scene_from_bazarr(media)
+        except Exception:
+            scene_name = media_path = ""
+        results = ready.rank_subtitle_results(results, scene_name, media_path)
         results = results[:40]
         token = uuid.uuid4().hex
         now = time.time()
@@ -3536,7 +3568,8 @@ class Syncer:
         try:
             cfg = Config(self.settings.all())
             enabled = {"added": cfg.notify_added, "downloaded": cfg.notify_downloaded,
-                       "failed": cfg.notify_failed, "cleanup": cfg.notify_cleanup}.get(event)
+                       "failed": cfg.notify_failed, "cleanup": cfg.notify_cleanup,
+                       "ready": cfg.notify_ready}.get(event)
             if not enabled or not (cfg.ntfy_url or cfg.discord_webhook):
                 return
             # Dry-run remembers its own key, so turning dry run off still sends the real event.
@@ -3691,6 +3724,10 @@ class Syncer:
                 log.warning("Notify history failed for %s: %s", service, safe_err(e, self.all_secrets()))
                 continue
             cursor = self.state.get(f"history_cursor_{service}")
+            try:
+                ready.enqueue_from_notify(self, kind, records)
+            except Exception as e:
+                log.warning("Ready enqueue failed for %s: %s", service, safe_err(e, self.all_secrets()))
             for item in group_imports(records, kind):
                 self.notify("downloaded", item["title"], year=item.get("year"), detail=item["detail"],
                             poster=item.get("poster") or "",
@@ -3720,7 +3757,8 @@ class Syncer:
 
 
 def notification_text(event, title, year=None, who="", detail=""):
-    labels = {"added": "Added", "downloaded": "Downloaded", "failed": "Failed", "cleanup": "Cleanup"}
+    labels = {"added": "Added", "downloaded": "Downloaded", "failed": "Failed", "cleanup": "Cleanup",
+              "ready": "Ready"}
     name = str(title or "Untitled").strip()[:180] or "Untitled"
     if isinstance(year, str) and year.isdigit():
         year = int(year)
@@ -4673,6 +4711,8 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_import_status()
             if p == "/api/tv/watchlist/subtitles":
                 return self._watchlist_subtitles()
+            if p == "/api/tv/watchlist/ready":
+                return self._watchlist_ready_list()
             if p == "/api/tv/person":
                 qs = parse_qs(urlparse(self.path).query)
                 q = lambda k, d="": (qs.get(k) or [d])[0]
@@ -4813,6 +4853,8 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_restore(body)
             if p == "/api/tv/watchlist/import":
                 return self._watchlist_import(body)
+            if p == "/api/tv/watchlist/subtitles/retry":
+                return self._watchlist_subtitles_retry(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -5119,8 +5161,28 @@ def make_handler(syncer, ui_password):
                 token = watchlist.token_from_headers(self.headers)
                 query = watchlist.parse_subtitle_query(parse_qs(urlparse(self.path).query))
                 result = watchlist.greek_availability(token, profile, query, version=VERSION)
+                result = dict(result)
+                result["watch"] = ready.watch_for_query(syncer.state, query)
             except watchlist.WatchlistError as e:
                 return self._watchlist_fail(e)
+            return self._send(200, result)
+
+        def _watchlist_ready_list(self):
+            try:
+                self._watchlist_profile()
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            return self._send(200, {"ok": True, "items": ready.list_watch(syncer.state)})
+
+        def _watchlist_subtitles_retry(self, body):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                result = ready.retry_now(syncer, token, profile, body, version=VERSION)
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except requests.RequestException as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets(), limit=150, prefix="Couldn't reach Bazarr: ")})
             return self._send(200, result)
 
         def _auto_fetch(self, tid, trigger, *, status_only=False):
@@ -5311,6 +5373,10 @@ def main():
             syncer.run_once()
         except Exception:
             log.exception("Sync cycle failed")
+        try:
+            syncer.run_ready_checks()
+        except Exception:
+            log.exception("Ready checks failed")
         try:
             syncer.maintain()
         except Exception:

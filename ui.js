@@ -532,6 +532,61 @@ function greekChip(code) {
   if (code === "forced") return "warn";
   return "";
 }
+function watchLabel(watch) {
+  if (!watch || !watch.status) return "";
+  const attempts = Number(watch.attempts || 0);
+  const max = Number(watch.max_attempts || 0);
+  if (watch.status === "searching" || watch.status === "pending") {
+    return max ? `Searching (${attempts}/${max})` : "Searching";
+  }
+  if (watch.status === "ready") return "Ready";
+  if (watch.status === "forced") return "Forced only";
+  if (watch.status === "unavailable") return "Unavailable";
+  return watch.status;
+}
+function watchChip(status) {
+  if (status === "ready") return "ok";
+  if (status === "forced" || status === "searching" || status === "pending") return "warn";
+  return "";
+}
+function greekNeedsRetry(res) {
+  const watch = res && res.watch;
+  if (watch && (watch.status === "forced" || watch.status === "unavailable")) return true;
+  const versions = Array.isArray(res && res.versions) ? res.versions : [];
+  if (versions.length) return versions.some(v => v.greek === "none" || v.greek === "forced");
+  const code = (res && res.greek) || "";
+  return code === "none" || code === "forced" || code === "unavailable";
+}
+function wlGreekWatch(res, retryAttrs) {
+  const watch = res && res.watch;
+  const label = watchLabel(watch);
+  const retry = greekNeedsRetry(res)
+    ? `<button class="link" type="button" data-wl-retry="${esc(retryAttrs)}">Retry Greek subtitles</button>`
+    : "";
+  if (!label && !retry) return "";
+  return `<div class="wl-greek-watch">${label ? `<span class="chip ${watchChip(watch.status)}">${esc(label)}</span>` : ""}${retry}</div>`;
+}
+function wlBindRetry(panel, payload, refresh) {
+  const btn = panel && panel.querySelector("[data-wl-retry]");
+  if (!btn) return;
+  btn.onclick = async () => {
+    const seq = wlGreekSeq;
+    const generation = wlGeneration;
+    const profileId = wlProfileId();
+    btn.disabled = true;
+    const res = await wlApi("/api/tv/watchlist/subtitles/retry", {method: "POST", body: JSON.stringify(payload)});
+    if (!wlGreekAlive(seq, generation, profileId) || !panel.isConnected) return;
+    btn.disabled = false;
+    if (!res) return;
+    if (res.error) {
+      const err = panel.querySelector(".wl-greek-retry-msg") || panel;
+      if (err === panel) panel.insertAdjacentHTML("beforeend", `<div class="err wl-greek-retry-msg">${esc(res.error)}</div>`);
+      else err.innerHTML = `<span class="err">${esc(res.error)}</span>`;
+      return;
+    }
+    if (refresh) await refresh();
+  };
+}
 function wlImportSummary(res, totals) {
   const added = totals ? totals.added : (res.added || 0);
   const skipped = totals ? totals.skipped : (res.skipped || 0);
@@ -701,7 +756,8 @@ async function wlGreek(kind, id) {
     return;
   }
   if (!res.found) { wlGreekSet(panel, `<div class="small">This movie is not in the Jellyfin library.</div>`); return; }
-  wlGreekSet(panel, wlGreekVersions(res));
+  wlGreekSet(panel, wlGreekVersions(res) + wlGreekWatch(res, "movie:" + id));
+  wlBindRetry(panel, {kind: "movie", tmdb: Number(id), title: res.title || ""}, () => wlGreek("movie", id));
 }
 async function wlGreekShow(tvdb, episodes, season, episode, fetchNow) {
   const panel = wlGreekPanel("show", tvdb);
@@ -729,7 +785,10 @@ async function wlGreekEpisode(tvdb, season, episode, episodes) {
   if (res.error) { live.innerHTML = `<span class="err">${esc(res.error)}</span>`; return; }
   if (!res.found) { live.innerHTML = `<span>That episode is not in the Jellyfin library.</span>`; return; }
   const title = res.title ? esc(res.title) + " · " : "";
-  live.innerHTML = `<div class="small">${title}S${esc(season)}E${esc(episode)}</div>` + wlGreekVersions(res);
+  live.innerHTML = `<div class="small">${title}S${esc(season)}E${esc(episode)}</div>` + wlGreekVersions(res)
+    + wlGreekWatch(res, "episode:" + tvdb + ":" + season + ":" + episode);
+  wlBindRetry(panel, {kind: "episode", tvdb: Number(tvdb), season: Number(season), episode: Number(episode),
+    title: res.title || ""}, () => wlGreekEpisode(tvdb, season, episode, episodes));
   if (episodes) wlBindEpisodePicks(panel, tvdb, episodes);
 }
 function renderWatchlistItems(items) {

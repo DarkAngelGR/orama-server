@@ -278,6 +278,10 @@ assert(css.includes(".wl-actions"), "Watchlist actions need a wrapping layout");
 assert(js.includes('JSON.stringify({offset:'), "Import must POST an offset");
 assert(js.includes("Forced Greek only") && js.includes("Greek subtitles"), "Greek labels missing");
 assert(js.includes("Greek status unknown") && js.includes("No Greek subtitles"), "none/unknown labels missing");
+assert(html.includes('name="notify_ready"') && html.includes('name="subtitle_retries"'), "Ready settings missing");
+assert(html.includes('name="subtitle_retry_max"') && html.includes('name="subtitle_min_score"'), "Retry limits missing");
+assert(html.includes('name="jellyfin_api_key"'), "Jellyfin API key field missing");
+assert(js.includes("Retry Greek subtitles") && js.includes("Searching ("), "Watch status labels missing");
 assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Dashboard must not persist tokens in web storage");
 
 const intervals = [];
@@ -563,6 +567,7 @@ assert(showPanel && !showPanel.classList.contains("hidden"), "Greek results must
 assert(showPanel.querySelector("[data-wl-season]") && showPanel.querySelector("[data-wl-episode]"),
   "Large shows need season and episode selects");
 assert(showPanel.textContent.includes("Forced Greek only"), "Forced-only tracks must be labeled");
+assert(showPanel.textContent.includes("Retry Greek subtitles"), "Forced-only episodes need a retry button");
 releaseMovie();
 await wait(20);
 await flush();
@@ -597,6 +602,32 @@ await flush();
 assert(!$("#wlList").textContent.includes("Greek subtitles"), "A late reply after logout must not restore Greek results");
 assert(!$("#wlImportMsg").textContent, "Logout must clear the import summary");
 assert(!$("#wlList").querySelector("[data-wl-greek-panel]:not(.hidden)"), "Logout must clear Greek results");
+
+fetchImpl = defaultFetch(async (pathName, method, body) => {
+  if (pathName.includes("/api/tv/watchlist/subtitles/retry") && method === "POST") {
+    assert(body.kind === "movie" && body.tmdb === 27205, "Retry must send the selected movie");
+    return jsonResponse({ok: true, found: true, downloaded: true, versions: [{label: "Version 1 (mkv)", greek: "full"}],
+      watch: {status: "ready", attempts: 1, max_attempts: 4}});
+  }
+  if (pathName.includes("kind=movie")) {
+    return jsonResponse({found: true, title: "Inception", versions: [{label: "Version 1 (mkv)", greek: "none"}],
+      watch: {status: "searching", attempts: 1, max_attempts: 4}});
+  }
+});
+await vm.runInContext("loadWatchlist()", sandbox);
+await flush();
+await signIn();
+$("#wlList").querySelector('[data-wl-subs="movie:27205"]').click();
+await wait(20);
+await flush();
+const moviePanel = $("#wlList").querySelector('[data-wl-greek-panel="movie:27205"]');
+assert(moviePanel && moviePanel.textContent.includes("Searching (1/4)"), "Watch searching status must render");
+assert(moviePanel.textContent.includes("Retry Greek subtitles"), "Missing Greek needs a retry button");
+moviePanel.querySelector("[data-wl-retry]").click();
+await wait(20);
+await flush();
+assert(fetchLog.some(x => x.method === "POST" && x.path === "/api/tv/watchlist/subtitles/retry"),
+  "Retry button must POST the watchlist retry endpoint");
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
