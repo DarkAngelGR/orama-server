@@ -4045,11 +4045,16 @@ class Updater:
             raise RuntimeError(f"GitHub answered {e.code}")
         except (urllib.error.URLError, TimeoutError) as e:
             raise RuntimeError(f"can't reach GitHub ({getattr(e, 'reason', e)})")
-        asset = next((a for a in rel.get("assets", []) if str(a.get("name", "")).endswith(".wgt")), None)
-        if not asset:
-            raise RuntimeError(f"release {rel.get('tag_name')} has no .wgt attached")
+        version = str(rel.get("tag_name") or "").removeprefix("v").removeprefix("V")
+        if not re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version) or rel.get("prerelease"):
+            raise RuntimeError("Expected a stable Orama release")
+        expected = f"Orama-{version}.wgt"
+        matches = [a for a in dicts(rel.get("assets")) if a.get("name") == expected]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one stable TV package named {expected}")
+        asset = matches[0]
         latest = {
-            "version": (rel.get("tag_name") or "").lstrip("vV"),
+            "version": version,
             "tag": rel.get("tag_name"),
             "name": rel.get("name") or rel.get("tag_name"),
             "notes": (rel.get("body") or "").strip()[:2000],
@@ -4199,8 +4204,16 @@ class Updater:
             raise InstallError(f"download failed ({getattr(e, 'reason', e)})")
         try:
             with zipfile.ZipFile(wgt) as z:
-                if "config.xml" not in z.namelist():
-                    raise InstallError("the release package has no config.xml")
+                if z.namelist().count("config.xml") != 1 or z.getinfo("config.xml").file_size > 256 * 1024:
+                    raise InstallError("Expected one small config.xml in the TV package")
+                root = ET.fromstring(z.read("config.xml"))
+                apps = root.findall("{http://tizen.org/ns/widgets}application")
+                if (root.tag != "{http://www.w3.org/ns/widgets}widget" or root.get("version") != version
+                        or len(apps) != 1 or apps[0].get("id") != "FlexPlexDA.flexplex"
+                        or apps[0].get("package") != "FlexPlexDA"):
+                    raise InstallError("Expected the stable Orama app matching the release version")
+        except ET.ParseError:
+            raise InstallError("Invalid TV package config.xml") from None
         except zipfile.BadZipFile:
             raise InstallError("the release package isn't a valid .wgt")
         self.log_line(f"checking the TV at {cfg['tv_ip']} and the certificate")

@@ -71,8 +71,8 @@
       <section class="card" id="wlAuthCard">
         <h2>Jellyfin</h2>
         <div id="wlSignedOut">
-          <p class="small muted">Sign in with your Jellyfin account on this server. The password stays in this page only until sign-in finishes.</p>
-          <form id="wlLogin" autocomplete="off">
+          <p class="small muted">Sign in with your Jellyfin account on this server. Orama sends your credentials to the configured Jellyfin server and keeps your session in this tab.</p>
+          <form id="wlLogin" method="post" autocomplete="off">
             <div class="row"><label for="wlUser">Username</label><input id="wlUser" type="text" name="username" autocomplete="username"></div>
             <div class="row"><label for="wlPass">Password</label><input id="wlPass" type="password" name="password" autocomplete="current-password"></div>
             <div class="hero-row tight"><button class="primary" type="submit">Sign in with Jellyfin</button><span id="wlLoginMsg" class="small muted"></span></div>

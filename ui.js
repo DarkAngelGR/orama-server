@@ -426,25 +426,35 @@ let wlToken = "";
 let wlProfile = null;
 let wlLookup = false;
 
-function wlHeaders() {
-  const h = {"Content-Type": "application/json"};
-  if (wlToken) h["X-Emby-Token"] = wlToken;
-  return h;
-}
+// Discard replies for an earlier profile, including late search and restore responses.
+let wlGeneration = 0;
 async function wlApi(path, opts={}) {
-  const r = await fetch(path, {headers: wlHeaders(), ...opts, headers: {...wlHeaders(), ...(opts.headers || {})}});
-  const text = await r.text();
-  let data = {};
-  try { data = text ? JSON.parse(text) : {}; }
-  catch (e) { data = {error: text || ("error " + r.status)}; }
-  if (!r.ok && !data.error) data.error = "error " + r.status;
-  data._status = r.status;
-  return data;
+  const generation = wlGeneration;
+  const headers = {"Content-Type": "application/json"};
+  if (wlToken && path.startsWith("/api/tv/watchlist")) headers["X-Emby-Token"] = wlToken;
+  try {
+    const r = await fetch(path, {...opts, headers});
+    const data = await r.json();
+    if (generation !== wlGeneration) return null;
+    if (wlToken && (r.status === 401 || r.status === 403)) {
+      wlClearAuth();
+      $("#wlLoginMsg").textContent = data.error || "Please sign in again.";
+      return null;
+    }
+    return r.ok ? data : {error: data.error || "Request failed (" + r.status + ")"};
+  } catch {
+    return generation === wlGeneration ? {error: "Could not reach Orama Server. Try again."} : null;
+  }
 }
 function wlClearAuth() {
+  wlGeneration++;
   wlToken = "";
   wlProfile = null;
-  const pass = $("#wlPass"); if (pass) pass.value = "";
+  $("#wlLogin").reset();
+  for (const id of ["wlQuery", "wlManualId", "wlManualTitle", "wlRestore"]) $("#"+id).value = "";
+  for (const id of ["wlSearchBox", "wlLoginMsg", "wlFindMsg", "wlIoMsg", "wlWho"]) $("#"+id).textContent = "";
+  renderWatchlistAuth();
+  renderWatchlistItems([]);
 }
 function renderWatchlistGate(st) {
   const gate = $("#wlGate"), appBox = $("#wlApp");
@@ -499,12 +509,18 @@ function renderWatchlistItems(items) {
 }
 async function loadWatchlist() {
   const st = await wlApi("/api/tv/watchlist/status");
+  if (!st) return;
+  if (st.error) {
+    $("#wlGate").classList.remove("hidden");
+    $("#wlGate").textContent = st.error;
+    return;
+  }
   if (!renderWatchlistGate(st)) return;
   renderWatchlistAuth();
   if (!wlToken) return;
   const data = await wlApi("/api/tv/watchlist");
+  if (!data) return;
   if (data.error) {
-    if (data._status === 401 || data._status === 403) { wlClearAuth(); renderWatchlistAuth(); }
     $("#wlIoMsg").textContent = data.error;
     $("#wlLoginMsg").textContent = data.error;
     return;
@@ -517,6 +533,7 @@ async function wlSave(kind, extId, title) {
   const body = {kind, title: title || ""};
   if (kind === "movie") body.tmdb = Number(extId); else body.tvdb = Number(extId);
   const res = await wlApi("/api/tv/watchlist", {method: "POST", body: JSON.stringify(body)});
+  if (!res) return;
   $("#wlFindMsg").textContent = res.error || (res.item && res.item.created === false ? "Already on this list." : "Saved.");
   if (!res.error) loadWatchlist();
 }
@@ -525,6 +542,7 @@ async function wlRemove(key) {
   const body = {kind};
   if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
   const res = await wlApi("/api/tv/watchlist/remove", {method: "POST", body: JSON.stringify(body)});
+  if (!res) return;
   $("#wlFindMsg").textContent = res.error || "Removed.";
   if (!res.error) loadWatchlist();
 }
@@ -533,6 +551,7 @@ async function wlRequest(key) {
   const body = {kind};
   if (kind === "movie") body.tmdb = Number(id); else body.tvdb = Number(id);
   const res = await wlApi("/api/tv/watchlist/request", {method: "POST", body: JSON.stringify(body)});
+  if (!res) return;
   $("#wlFindMsg").textContent = res.error || ("Request: " + (res.status || "done"));
 }
 $("#wlLogin").onsubmit = async e => {
@@ -541,21 +560,28 @@ $("#wlLogin").onsubmit = async e => {
   msg.textContent = "Signing in…";
   const username = $("#wlUser").value;
   const password = $("#wlPass").value;
-  const res = await wlApi("/api/tv/watchlist/login", {method: "POST", body: JSON.stringify({username, password})});
+  const submit = $("#wlLogin button");
+  if (submit.disabled) return;
+  submit.disabled = true;
   $("#wlPass").value = "";
+  const res = await wlApi("/api/tv/watchlist/login", {method: "POST", body: JSON.stringify({username, password})});
+  if (!res) return;
+  submit.disabled = false;
   if (res.error || !res.token) { msg.textContent = res.error || "Sign-in failed."; return; }
+  wlGeneration++;
   wlToken = res.token;
   wlProfile = res.profile || null;
   msg.textContent = "";
   loadWatchlist();
 };
-$("#wlLogout").onclick = () => { wlClearAuth(); renderWatchlistAuth(); renderWatchlistItems([]); };
+$("#wlLogout").onclick = wlClearAuth;
 $("#wlSearch").onclick = async () => {
   const kind = $("#wlKind").value, q = $("#wlQuery").value.trim();
   if (!wlLookup) { $("#wlFindMsg").textContent = "Lookup is unavailable. Save by TMDB or TVDB id."; return; }
   if (!q) { $("#wlFindMsg").textContent = "Type a title to search."; return; }
   $("#wlFindMsg").textContent = "Searching…";
-  const res = await api("/api/tv/lookup?kind=" + encodeURIComponent(kind) + "&q=" + encodeURIComponent(q));
+  const res = await wlApi("/api/tv/lookup?kind=" + encodeURIComponent(kind) + "&q=" + encodeURIComponent(q));
+  if (!res) return;
   if (res.error) { $("#wlFindMsg").textContent = res.error; return; }
   const items = res.items || [];
   $("#wlSearchBox").innerHTML = items.length
@@ -582,6 +608,7 @@ $("#wlManualSave").onclick = () => {
 };
 $("#wlExport").onclick = async () => {
   const res = await wlApi("/api/tv/watchlist/export");
+  if (!res) return;
   if (res.error) { $("#wlIoMsg").textContent = res.error; return; }
   const blob = new Blob([JSON.stringify(res, null, 2)], {type: "application/json"});
   const a = document.createElement("a");
@@ -595,11 +622,29 @@ $("#wlRestore").onchange = async () => {
   const file = $("#wlRestore").files[0];
   $("#wlRestore").value = "";
   if (!file) return;
+  const generation = wlGeneration;
   try {
     const data = JSON.parse(await file.text());
-    const res = await wlApi("/api/tv/watchlist/restore", {method: "POST", body: JSON.stringify(data)});
-    $("#wlIoMsg").textContent = res.error || `Restored ${res.added || 0}, skipped ${res.skipped || 0}.`;
-    if (!res.error) loadWatchlist();
+    if (generation !== wlGeneration) return;
+    if (data?.kind !== "orama-watchlist" || data.version !== 1 || !Array.isArray(data.items)) {
+      $("#wlIoMsg").textContent = "Choose an Orama watchlist backup.";
+      return;
+    }
+    const counts = {added: 0, skipped: 0, invalid: 0};
+    // Keep each request within the API limit, even for long, multilingual lists.
+    for (let i = 0; i < data.items.length; i += 500) {
+      const body = JSON.stringify({items: data.items.slice(i, i + 500)});
+      const res = await wlApi("/api/tv/watchlist/restore", {method:"POST", body});
+      if (!res) return;
+      if (res.error) {
+        $("#wlIoMsg").textContent = `Restored ${counts.added} before the error. ${res.error}`;
+        loadWatchlist();
+        return;
+      }
+      for (const key of Object.keys(counts)) counts[key] += res[key] || 0;
+    }
+    $("#wlIoMsg").textContent = `Restored ${counts.added}, skipped ${counts.skipped}, invalid ${counts.invalid}.`;
+    loadWatchlist();
   } catch (e) {
     $("#wlIoMsg").textContent = "That file is not valid JSON.";
   }

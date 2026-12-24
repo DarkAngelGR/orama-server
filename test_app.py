@@ -3371,6 +3371,32 @@ def updater_tests():
                 assert open(cert, "rb").read() == b"cert-bytes"
                 assert not os.path.exists(os.path.join(td, "apps2samsung", "author.p12"))
 
+                # GitHub may also list Beta. Check the widget itself before any TV contact.
+                from unittest.mock import Mock, patch
+                import io, zipfile
+                candidate = app.Updater(td, sy.settings)
+                release = {"tag_name": "v1.2.3", "assets": [
+                    {"name": "Orama-Beta-1.2.3.wgt", "url": "beta"},
+                    {"name": "Orama-1.2.3.wgt", "url": "stable"}]}
+                with patch.object(candidate, "github", return_value=io.BytesIO(json.dumps(release).encode())):
+                    stable = candidate.check_latest()
+                assert stable["asset"] == "stable"
+                for app_id, valid in (("OramaBeta1.OramaBeta", False), ("FlexPlexDA.flexplex", True)):
+                    buf = io.BytesIO()
+                    with zipfile.ZipFile(buf, "w") as z:
+                        z.writestr("config.xml", f'<widget xmlns="http://www.w3.org/ns/widgets" version="1.2.3">'
+                                   f'<application xmlns="http://tizen.org/ns/widgets" id="{app_id}" '
+                                   f'package="{app_id.split(".")[0]}"/></widget>')
+                    buf.seek(0)
+                    signer = Mock(return_value=(0, {"ok": True}, ""))
+                    with patch.object(candidate, "github", return_value=buf), patch.object(candidate, "a2s", signer), \
+                            patch.object(candidate, "certificate_covers_tv") as check:
+                        try:
+                            candidate.do_install(stable)
+                        except app.InstallError:
+                            assert not valid
+                        assert signer.call_count == check.call_count == int(valid)
+
                 installed = []
                 up.check_latest = lambda: {"version": "3.1.0", "notes": "", "tag": "v3.1.0", "name": "3.1.0",
                                             "published": "", "url": "", "asset": "http://example/a.wgt",
