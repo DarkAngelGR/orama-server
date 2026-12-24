@@ -55,6 +55,54 @@ and Bazarr is told about them. The same page installs a new Orama release on a S
   </tr>
 </table>
 
+## Try the 3.0 alpha locally
+
+The 3.0 work lives in this checkout. The registry instructions below are for
+the published release. Keep your normal installation running separately.
+The alpha uses a new Docker volume, listens on this computer at
+[localhost:18789](http://127.0.0.1:18789) and disables the old installer port.
+
+1. Copy the two alpha settings from [.env.example](.env.example) into a local
+   `.env` file. Set `ORAMA_ALPHA_PASSWORD` to a separate password and
+   `JELLYFIN_URL` to the trusted base URL reachable **from the container**.
+   Prefer HTTPS. A loopback address there would point back at the container.
+2. Build from this directory and start the alpha.
+
+   ```sh
+   docker build -t orama-server:3.0.0-alpha.1 .
+   docker compose -f compose.alpha.yaml up -d --no-build
+   ```
+
+3. Open the local link and use any username with the alpha password.
+   Start with fresh data. Leave Plex, TV installation, cleanup and live
+   requests disabled during testing. Saved settings override environment
+   defaults, including dry run.
+4. To stop the alpha and keep its data, run
+   `docker compose -f compose.alpha.yaml down`. The named volume is reused
+   next time. Keep that volume separate from production data and certificates.
+
+### Jellyfin watchlists
+
+Open **Watchlist** in the server dashboard and sign in to the configured
+Jellyfin server. The first password prompt protects the Orama administration
+page. Only give that password to trusted administrators. The second sign-in
+selects a Jellyfin profile. Orama forwards these credentials to the configured
+Jellyfin server and keeps the returned session in page memory. Reloading the
+page requires a fresh sign-in.
+
+- **Save** records a movie by TMDB ID or a show by TVDB ID. You can enter
+  the ID and title directly. Search needs Radarr for movies or Sonarr for
+  shows. Saving and removing titles only changes this profile's list.
+- **Request** explicitly asks the corresponding service for the title.
+  Leave dry run enabled to preview the request without adding it.
+- **Export JSON** downloads this list. **Restore JSON** adds missing entries
+  to the signed-in profile and keeps the existing ones. Neither action runs
+  a request. Back up the entire data volume separately for settings, Plex
+  history and signing certificates.
+- Restricted Jellyfin profiles are excluded from this first version.
+  The existing TV app and its local request history are unchanged. Existing
+  Plex sync rules still run independently if you enable them.
+
 ## Quick start
 
 You need Docker, a Plex server you own, and Sonarr and/or Radarr. Host networking is on so the
@@ -211,7 +259,7 @@ independently of the model.
 
 `app.py` is the service (Python standard library plus `requests`). `ui.html`, `ui.css` and `ui.js`
 are the page. `python test_app.py` runs the tests against fake Plex, Sonarr and Radarr.
-Releases are published when `VERSION` in `app.py` changes on `main`.
+Stable versions in `app.py` publish from `main`. The release workflow skips prereleases.
 
 ## License
 

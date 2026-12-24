@@ -1,0 +1,9 @@
+# The working directory can hold Plex credentials, the TV certificate and backups.
+**
+!*.py
+!requirements.txt
+!ui*.html
+!ui*.js
+!ui*.css
+!fonts/
+!fonts/**

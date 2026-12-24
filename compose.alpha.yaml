@@ -1,0 +1,21 @@
+# Separate from the normal host-network deployment, even on the same machine.
+name: orama-server-alpha
+services:
+  server:
+    image: orama-server:3.0.0-alpha.1
+    build: .
+    ports:
+      - "127.0.0.1:${ORAMA_ALPHA_PORT:-18789}:8789"
+    environment:
+      UI_PASSWORD: ${ORAMA_ALPHA_PASSWORD:?Set a separate password for the alpha}
+      JELLYFIN_URL: ${JELLYFIN_URL:?Set the Jellyfin base URL reachable from Docker}
+      INSTALLER_PORT: "0"
+      DRY_RUN: "true"
+      AUTO_INSTALL: "false"
+      ALLOW_REINSTALL: "false"
+      CLEANUP_WATCHED: "false"
+      CLEANUP_UNPLAYED: "false"
+    volumes:
+      - alpha-data:/data
+volumes:
+  alpha-data:

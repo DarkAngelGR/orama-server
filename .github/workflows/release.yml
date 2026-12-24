@@ -25,31 +25,35 @@ jobs:
         run: |
           V=$(sed -n 's/^VERSION = "\([^"]*\)"/\1/p' app.py)
           echo "version=$V" >> "$GITHUB_OUTPUT"
-          if gh release view "v$V" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; fi
+          # Never publish an alpha under the stable image names.
+          if [[ ! "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Skipping stable release for $V"
+            exit 0
+          fi
+          if ! gh release view "v$V" >/dev/null 2>&1; then echo "publish=true" >> "$GITHUB_OUTPUT"; fi
           OWNER=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           echo "OWNER=$OWNER" >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Test
-        if: steps.v.outputs.exists != 'true'
         run: |
           pip install -r requirements.txt
           python test_app.py
 
       - uses: docker/setup-qemu-action@v3
-        if: steps.v.outputs.exists != 'true'
+        if: steps.v.outputs.publish == 'true'
       - uses: docker/setup-buildx-action@v3
-        if: steps.v.outputs.exists != 'true'
+        if: steps.v.outputs.publish == 'true'
       - uses: docker/login-action@v3
-        if: steps.v.outputs.exists != 'true'
+        if: steps.v.outputs.publish == 'true'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
       - name: Build and push the image
-        if: steps.v.outputs.exists != 'true'
+        if: steps.v.outputs.publish == 'true'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -66,7 +70,7 @@ jobs:
             org.opencontainers.image.licenses=MIT
 
       - name: Publish the release
-        if: steps.v.outputs.exists != 'true'
+        if: steps.v.outputs.publish == 'true'
         run: |
           git log -1 --pretty=%B | grep -vE '^Co-Authored-By:' > notes.md
           printf '\n```\ndocker pull ghcr.io/%s/orama-server:%s\n```\n\nThe same image is also published as `ghcr.io/%s/watchlist-sync:%s`.\n' "$OWNER" "$V" "$OWNER" "$V" >> notes.md

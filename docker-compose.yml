@@ -10,6 +10,7 @@ services:
     environment:
       - TZ=Europe/London        # your time zone
       # - UI_PASSWORD=change-me # optional: password-protect the web UI (recommended). PASSWORD is accepted too.
+      # - JELLYFIN_URL=http://jellyfin.lan:8096  # 3.0 profile lists also require UI_PASSWORD
       # - PORT=8789             # web UI and API
       # - INSTALLER_PORT=8790   # old installer API for TVs that still call 8790. Set 0 to turn it off.
       # - TV_IP=192.168.1.50    # Samsung TV. Needed to install Orama.
