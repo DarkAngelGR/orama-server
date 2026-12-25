@@ -9,7 +9,7 @@ services:
     environment:
       DATA_DIR: /data
       PORT: "8788"
-      BIND_IP: "${BIND_IP:-127.0.0.1}"
+      BIND_IP: "${BIND_IP:-${AI_BIND_IP:-127.0.0.1}}"   # AI_BIND_IP: older .env files
     volumes:
       - recommender-data:/data
 

@@ -304,6 +304,13 @@ def candidate_id(item):
     return kind + ":" + str(int(identifier))
 
 
+def number(value):
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.
+
+
 def collection_key(item):
     """Only group explicitly identified franchise collections or clear sequel titles.
 
@@ -345,6 +352,7 @@ class Recommender:
         with sqlite3.connect(self.db) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS hermes_rank (key TEXT PRIMARY KEY, picks TEXT NOT NULL,"
                          " created_at INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS hermes_call (at REAL NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS feedback (kind TEXT NOT NULL, item_id TEXT NOT NULL,"
                          " action TEXT NOT NULL, updated_at INTEGER NOT NULL,"
                          " PRIMARY KEY(kind, item_id))")
@@ -353,7 +361,6 @@ class Recommender:
                          " PRIMARY KEY(day,event,source))")
         self.lock = threading.RLock()
         self.hermes_lock = threading.Lock()
-        self.hermes_calls = []
         self.hermes_failed = {}
         self.favorites = []
         self.last_synced = 0
@@ -390,7 +397,6 @@ class Recommender:
     def _cached_hermes(self, key):
         cutoff = int(time.time()) - 86400
         with sqlite3.connect(self.db, timeout=5) as conn:
-            conn.execute("DELETE FROM hermes_rank WHERE created_at < ?", (cutoff,))
             row = conn.execute("SELECT picks FROM hermes_rank WHERE key=? AND created_at>=?",
                                (key, cutoff)).fetchone()
         if not row:
@@ -403,16 +409,24 @@ class Recommender:
 
     def _store_hermes(self, key, picks):
         with sqlite3.connect(self.db, timeout=5) as conn:
+            conn.execute("DELETE FROM hermes_rank WHERE created_at < ?", (int(time.time()) - 86400,))
             conn.execute("INSERT OR REPLACE INTO hermes_rank(key, picks, created_at) VALUES(?,?,?)",
                          (key, json.dumps(picks), int(time.time())))
 
-    def _hermes_ready(self, key):
+    def _claim_hermes_call(self, key):
+        """Count one call against the hourly cap. Only call while holding hermes_lock.
+
+        Stored in sqlite so a restart does not reset the Codex quota guard.
+        """
         now = time.time()
-        failed = self.hermes_failed.get(key, 0)
-        if failed and now - failed < 600:
+        if now - self.hermes_failed.get(key, 0) < 600 or self._cached_hermes(key) is not None:
             return False
-        self.hermes_calls = [stamp for stamp in self.hermes_calls if now - stamp < 3600]
-        return len(self.hermes_calls) < HERMES_MAX_PER_HOUR
+        with sqlite3.connect(self.db, timeout=1) as conn:
+            conn.execute("DELETE FROM hermes_call WHERE at < ?", (now - 3600,))
+            if conn.execute("SELECT COUNT(*) FROM hermes_call").fetchone()[0] >= HERMES_MAX_PER_HOUR:
+                return False
+            conn.execute("INSERT INTO hermes_call(at) VALUES(?)", (now,))
+        return True
 
     def _parse_hermes(self, raw, allowed):
         body = json.loads(raw)
@@ -441,11 +455,6 @@ class Recommender:
 
     def _ask_hermes(self, key, payload, allowed):
         try:
-            now = time.time()
-            self.hermes_calls = [stamp for stamp in self.hermes_calls if now - stamp < 3600]
-            if len(self.hermes_calls) >= HERMES_MAX_PER_HOUR:
-                return
-            self.hermes_calls.append(now)
             body = json.dumps({
                 "messages": [
                     {"role": "system", "content": HERMES_PROMPT},
@@ -466,26 +475,55 @@ class Recommender:
         finally:
             self.hermes_lock.release()
 
-    def _apply_hermes(self, items, picks):
-        by_id = {candidate_id(item): item for item in items}
-        ordered, used = [], set()
-        for pick in picks:
-            if not isinstance(pick, dict):
-                continue
-            item_id = pick.get("id")
-            item = by_id.get(item_id)
-            if item is None or item_id in used:
-                continue
-            used.add(item_id)
-            ranked = dict(item)
-            reason = pick.get("reason")
-            if isinstance(reason, str) and reason.strip():
-                ranked["ai_reason"] = reason.strip()[:120]
-            ordered.append(ranked)
-        for item in items:
-            if candidate_id(item) not in used:
-                ordered.append(item)
-        return ordered
+    def _hermes_boost(self, scored, favorites, labels, query, mood):
+        """Add cached Hermes picks to the scores, or ask for them in the background."""
+        top = []
+        for _, _, item in sorted(scored, key=lambda row: (-row[0], row[1]))[:40]:
+            ident = candidate_id(item)
+            top.append({
+                "id": ident,
+                "title": str(item.get("title") or "")[:150],
+                "year": item.get("year") or "",
+                "genres": sorted(genres(item)),
+                "overview": str(item.get("overview") or "")[:240],
+                "runtime": item.get("runtime") or 0,
+                "feedback": labels.get(tuple(ident.split(":")), ""),
+            })
+        payload = {"favorites": [str(f.get("title") or "")[:150] for f in favorites],
+                   "query": query, "mood": mood, "candidates": top}
+        key = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        try:
+            picks = self._cached_hermes(key)
+            if picks is None:
+                if self.hermes_lock.acquire(blocking=False):
+                    started = False
+                    try:
+                        if self._claim_hermes_call(key):
+                            allowed = {row["id"] for row in top}
+                            threading.Thread(target=self._ask_hermes, args=(key, payload, allowed),
+                                             daemon=True).start()
+                            started = True
+                    finally:
+                        if not started:
+                            self.hermes_lock.release()
+                return scored
+        except sqlite3.Error as exc:
+            log.warning("Hermes cache unavailable: %s", type(exc).__name__)
+            return scored
+        by_id = {pick["id"]: (place, pick) for place, pick in enumerate(picks)
+                 if isinstance(pick, dict) and isinstance(pick.get("id"), str)}
+        boosted = []
+        for score, index, item in scored:
+            hit = by_id.get(candidate_id(item))
+            # The viewer's own rules beat Hermes: no lift for "less like this" or too long for "short".
+            too_long = mood == "short" and (item.get("kind") != "movie" or number(item.get("runtime")) > 110)
+            if hit and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not too_long:
+                place, pick = hit
+                # Half-point steps keep Hermes's order above metadata; franchise diversity can still reorder.
+                score = 3. + .5 * (len(picks) - place)
+                item = dict(item, ai_reason=str(pick.get("reason") or item["ai_reason"])[:120])
+            boosted.append((score, index, item))
+        return boosted
 
     def feedback(self, kind, item_id, action):
         """Store only a title ID and explicit preference, never a token or history."""
@@ -603,11 +641,7 @@ class Recommender:
                 if not query:
                     reason = "Fits your " + mood.replace("_", "-") + " mood"
             if mood == "short":
-                runtime = item.get("runtime") or 0
-                try:
-                    mins = float(runtime)
-                except (TypeError, ValueError):
-                    mins = 0.
+                mins = number(item.get("runtime"))
                 if kind != "movie" or mins > 110:
                     score -= .75
                 elif mins and mins <= 105:
@@ -621,6 +655,8 @@ class Recommender:
             ranked = dict(item)
             ranked["ai_reason"] = reason[:120]
             scored.append((score, index, ranked))
+        if HERMES_URL and HERMES_API_KEY and scored:
+            scored = self._hermes_boost(scored, favorites, labels, query, mood)
         # Diversify the top row, including a franchise limit. Collection IDs
         # win, with conservative title-sequel parsing only as a fallback.
         remaining, picked = list(scored), []
@@ -651,28 +687,6 @@ class Recommender:
                     max_sim[other[1]] = max(max_sim[other[1]],
                                             metadata_score(other[2], best[2]))
         items = [x[2] for x in picked]
-        if HERMES_URL and HERMES_API_KEY and items:
-            candidate_ids = [candidate_id(item) for item in items]
-            key = self._hermes_key(favorites, candidate_ids, query, mood)
-            picks = self._cached_hermes(key)
-            if picks is not None:
-                items = self._apply_hermes(items, picks)
-            elif self._hermes_ready(key) and self.hermes_lock.acquire(blocking=False):
-                top = items[:40]
-                allowed = set(candidate_ids[:40])
-                payload = {
-                    "favorites": [str(f.get("title") or "")[:150] for f in favorites[:30]],
-                    "query": query,
-                    "mood": mood,
-                    "candidates": [{
-                        "id": candidate_id(item),
-                        "title": str(item.get("title") or "")[:150],
-                        "year": item.get("year") or "",
-                        "genres": sorted(genres(item)),
-                        "overview": str(item.get("overview") or "")[:240],
-                    } for item in top],
-                }
-                threading.Thread(target=self._ask_hermes, args=(key, payload, allowed), daemon=True).start()
         gems = [row for row in items
                 if not set(row.get("source_rows") or []) & {"trending", "popular"}
                 and float(row.get("rating") or 0) >= 6.5]

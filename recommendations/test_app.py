@@ -379,6 +379,31 @@ class HermesRankingTests(unittest.TestCase):
             capped = engine.rank(self.candidates, query="another search")
             self.assertEqual([i["tmdb"] for i in capped["items"]], [2, 1])
 
+    def test_hourly_cap_survives_restart_and_cached_picks_respect_feedback(self):
+        calls = []
+
+        def ok(req, timeout=None):
+            calls.append(req)
+            return FakeHermesResponse(hermes_body([{"id": "movie:1", "reason": "pick"}]))
+
+        with tempfile.TemporaryDirectory() as temp, self.configured(), \
+             patch.object(ai, "HERMES_MAX_PER_HOUR", 1), \
+             patch.object(ai, "urlopen", side_effect=ok):
+            engine = ai.Recommender(temp, start_worker=False)
+            engine.favorites = list(self.favorites)
+            engine.rank(self.candidates)
+            wait_for_hermes(engine)
+            engine = ai.Recommender(temp, start_worker=False)      # restart
+            engine.favorites = list(self.favorites)
+            engine.rank(self.candidates, query="another search")
+            wait_for_hermes(engine)
+            self.assertEqual(len(calls), 1)
+            engine.feedback("movie", 1, "less")                   # cached pick loses to feedback
+            self.assertEqual(len(calls), 1)
+            engine.feedback("movie", 1, "hide")
+            shown = [i["tmdb"] for i in engine.rank(self.candidates)["items"]]
+            self.assertNotIn(1, shown)
+
     def test_missing_hermes_config_never_calls_out(self):
         with tempfile.TemporaryDirectory() as temp, \
              patch.object(ai, "HERMES_URL", ""), patch.object(ai, "HERMES_API_KEY", ""), \

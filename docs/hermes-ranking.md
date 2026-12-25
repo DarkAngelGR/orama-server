@@ -9,7 +9,8 @@ Replace its only local model (Ollama embeddings) with a ranking call to Hermes.
   ranking at once, and a background thread asks Hermes. The next request for the same input gets Hermes's order.
 - Hermes gets: up to 30 favourite titles, search text, mood, and up to 40 top metadata-scored candidates
   (short id, title, year, genres, short overview). It returns JSON `{"picks":[{"id","reason"}]}`.
-  Unknown or repeated ids are ignored; reasons are capped at 120 characters. Everything else keeps
+  Unknown or repeated ids are ignored; reasons are capped at 120 characters. Picks lead in Hermes order,
+  but hidden, "less like this", the short mood and franchise diversity still apply. Everything else keeps
   the metadata order after the picks. Hidden, watched and less-liked handling stays.
 - Cache answers in the service's sqlite, keyed by a hash of favourites, candidate ids, query and mood,
   for 24 h. One call at a time, and a hard cap on calls per hour (env `HERMES_MAX_PER_HOUR`, default 20)
