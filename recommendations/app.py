@@ -487,7 +487,6 @@ class Recommender:
                 "genres": sorted(genres(item)),
                 "overview": str(item.get("overview") or "")[:240],
                 "runtime": item.get("runtime") or 0,
-                "feedback": labels.get(tuple(ident.split(":")), ""),
             })
         payload = {"favorites": [str(f.get("title") or "")[:150] for f in favorites],
                    "query": query, "mood": mood, "candidates": top}
@@ -512,15 +511,15 @@ class Recommender:
             return scored
         by_id = {pick["id"]: (place, pick) for place, pick in enumerate(picks)
                  if isinstance(pick, dict) and isinstance(pick.get("id"), str)}
-        boosted = []
+        boosted, top_score = [], max(row[0] for row in scored)
         for score, index, item in scored:
             hit = by_id.get(candidate_id(item))
             # The viewer's own rules beat Hermes: no lift for "less like this" or too long for "short".
-            too_long = mood == "short" and (item.get("kind") != "movie" or number(item.get("runtime")) > 110)
-            if hit and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not too_long:
+            not_short = mood == "short" and not (item.get("kind") == "movie" and 0 < number(item.get("runtime")) <= 110)
+            if hit and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not not_short:
                 place, pick = hit
-                # Half-point steps keep Hermes's order above metadata; franchise diversity can still reorder.
-                score = 3. + .5 * (len(picks) - place)
+                # All picks sit in a .8 band above metadata, narrower than the .9 franchise penalty.
+                score = top_score + .8 * (len(picks) - place) / len(picks)
                 item = dict(item, ai_reason=str(pick.get("reason") or item["ai_reason"])[:120])
             boosted.append((score, index, item))
         return boosted

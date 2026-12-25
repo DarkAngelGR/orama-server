@@ -404,6 +404,29 @@ class HermesRankingTests(unittest.TestCase):
             shown = [i["tmdb"] for i in engine.rank(self.candidates)["items"]]
             self.assertNotIn(1, shown)
 
+    def test_hermes_picks_keep_franchise_limit_short_mood_and_private_votes(self):
+        picks = [{"id": "movie:%d" % n, "reason": "pick"} for n in range(1, 8)]
+        sent = []
+
+        def ok(req, timeout=None):
+            sent.append(req.data.decode())
+            return FakeHermesResponse(hermes_body(picks))
+
+        films = [{"kind": "movie", "tmdb": n, "title": "Saga %d" % n, "collection_id": 9, "runtime": 0,
+                  "genres": ["Science Fiction"]} for n in range(1, 7)]
+        films.append({"kind": "movie", "tmdb": 7, "title": "Loner", "runtime": 90, "genres": ["Science Fiction"]})
+        with tempfile.TemporaryDirectory() as temp, self.configured(), \
+             patch.object(ai, "urlopen", side_effect=ok):
+            engine = ai.Recommender(temp, start_worker=False)
+            engine.favorites = list(self.favorites)
+            engine.feedback("movie", 2, "less")
+            for mood in ("any", "short"):
+                engine.rank(films, mood=mood)
+                wait_for_hermes(engine)
+            self.assertNotIn("less", sent[0])
+            self.assertIn(7, [i["tmdb"] for i in engine.rank(films)["items"][:2]])
+            self.assertEqual(engine.rank(films, mood="short")["items"][0]["tmdb"], 7)
+
     def test_missing_hermes_config_never_calls_out(self):
         with tempfile.TemporaryDirectory() as temp, \
              patch.object(ai, "HERMES_URL", ""), patch.object(ai, "HERMES_API_KEY", ""), \
