@@ -136,16 +136,22 @@ def reserve_auto(syncer, profile, item, trigger):
     now = _now()
     day_limit = settings.get("request_limit_day", 0)
     week_limit = settings.get("request_limit_week", 0)
+    title = item.get("title") or ""
+    ext_id = item.get("ext_id")
     with syncer.state.lock, syncer.state.db:
         row = syncer.state.db.execute(
-            "SELECT req_id FROM auto_fetch_quota WHERE trigger=?", (trigger,)
+            "SELECT req_id, profile FROM auto_fetch_quota WHERE trigger=?", (trigger,)
         ).fetchone()
         if row:
             existing = syncer.state.db.execute(
-                "SELECT status FROM request_queue WHERE id=?", (row[0],)
+                "SELECT status, profile, ext_id, title FROM request_queue WHERE id=?", (row[0],)
             ).fetchone()
             if existing and existing[0] in _ACTIVE:
-                return row[0]
+                same = (row[1] == profile["id"] and existing[1] == profile["id"]
+                        and existing[2] == ext_id and (existing[3] or "") == title)
+                if same:
+                    return row[0]
+                raise RequestError(409, "This auto-fetch trigger is already in use")
         req_id = _reserve_locked(syncer, profile, item, "sending", now, day_limit, week_limit)
         syncer.state.db.execute(
             "INSERT OR REPLACE INTO auto_fetch_quota (trigger, profile, req_id) VALUES (?,?,?)",
@@ -154,19 +160,17 @@ def reserve_auto(syncer, profile, item, trigger):
         return req_id
 
 
-def finish_auto(syncer, trigger, ok):
+def finish_auto(syncer, req_id, ok):
+    """Finalize or release only the reservation this request acquired."""
+    if not req_id:
+        return
     with syncer.state.lock, syncer.state.db:
-        row = syncer.state.db.execute(
-            "SELECT req_id FROM auto_fetch_quota WHERE trigger=?", (trigger,)
-        ).fetchone()
-        if not row:
-            return
         syncer.state.db.execute(
             "UPDATE request_queue SET status=? WHERE id=? AND status='sending'",
-            ("sent" if ok else "failed", row[0]),
+            ("sent" if ok else "failed", req_id),
         )
         if not ok:
-            syncer.state.db.execute("DELETE FROM auto_fetch_quota WHERE trigger=?", (trigger,))
+            syncer.state.db.execute("DELETE FROM auto_fetch_quota WHERE req_id=?", (req_id,))
 
 
 def _set_status(state, req_id, status, decided_by="", now=None):

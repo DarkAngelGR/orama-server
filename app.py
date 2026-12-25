@@ -6319,11 +6319,9 @@ def make_handler(syncer, ui_password, tv_password=""):
                     or not re.fullmatch(r"[A-Za-z0-9:_-]{1,150}", trigger)):
                 return self._send(400, {"error": "A TMDB movie ID and a valid trigger ID are required"})
             token = watchlist.token_from_headers(self.headers)
-            profile = None
-            item = None
-            reserved = False
-            if token and not status_only:
-                try:
+            reserved = None
+            try:
+                if token and not status_only:
                     profile = self._watchlist_profile()
                     item = {"kind": "movie", "ext_id": tid, "title": "", "tmdb": tid}
                     blocked = syncer.tv_auto_precheck(tid)
@@ -6332,27 +6330,25 @@ def make_handler(syncer, ui_password, tv_password=""):
                     settings = approvals._settings(syncer)
                     if settings.get("request_approval") and not profile.get("admin"):
                         return self._send(200, approvals.submit(syncer, profile, item, profile.get("name") or ""))
-                    approvals.reserve_auto(syncer, profile, item, trigger)
-                    reserved = True
-                except approvals.RequestError as e:
-                    return self._send(e.status, {"error": e.message})
-                except watchlist.WatchlistError as e:
-                    return self._watchlist_fail(e)
-            try:
+                    reserved = approvals.reserve_auto(syncer, profile, item, trigger)
                 fn = syncer.tv_auto_status if status_only else syncer.tv_auto_fetch
                 result = fn(tid, trigger)
                 if reserved:
                     ok = isinstance(result, dict) and result.get("status") in (
                         "added", "already-there", "pending", "searching")
-                    approvals.finish_auto(syncer, trigger, ok)
+                    approvals.finish_auto(syncer, reserved, ok)
                 return self._send(200, result)
             except approvals.RequestError as e:
                 if reserved:
-                    approvals.finish_auto(syncer, trigger, False)
+                    approvals.finish_auto(syncer, reserved, False)
                 return self._send(e.status, {"error": e.message})
+            except watchlist.WatchlistError as e:
+                if reserved:
+                    approvals.finish_auto(syncer, reserved, False)
+                return self._watchlist_fail(e)
             except Exception as e:
                 if reserved:
-                    approvals.finish_auto(syncer, trigger, False)
+                    approvals.finish_auto(syncer, reserved, False)
                 return self._send(502, {"error": safe_err(e, syncer.all_secrets(), limit=150, prefix="Could not verify Radarr availability: ")})
 
         def _recommend(self):

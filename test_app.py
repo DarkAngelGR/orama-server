@@ -4214,6 +4214,48 @@ def native_watchlist_tests():
             s.settings.update({"request_limit_day": 0, "auto_fetch": False})
             s.cfg = app.Config(s.settings.all())
 
+        s.settings.update({"request_approval": False, "request_limit_day": 0, "auto_fetch": True,
+                           "radarr_api_key": "k_rad_secret"})
+        s.cfg = app.Config(s.settings.all())
+        try:
+            secret = "k_rad_secret"
+            with patch.object(s, "tv_auto_precheck", side_effect=requests.RequestException("Radarr key " + secret)):
+                code, precheck_err, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-precheck"},
+                                           token="tok-ada-secret")
+            assert code == 502, (code, precheck_err)
+            assert secret not in json.dumps(precheck_err), precheck_err
+            assert "Could not verify Radarr availability" in precheck_err.get("error", ""), precheck_err
+        finally:
+            s.settings.update({"auto_fetch": False})
+            s.cfg = app.Config(s.settings.all())
+
+        approvals.ensure_table(s.state.db)
+        s.settings.update({"request_limit_day": 2, "request_limit_week": 0})
+        ada = {"id": "user-ada", "name": "Ada"}
+        bea = {"id": "user-bea", "name": "Bea"}
+        dune = {"kind": "movie", "ext_id": 27205, "title": "Dune"}
+        heat = {"kind": "movie", "ext_id": 949, "title": "Heat"}
+        first = approvals.reserve_auto(s, ada, dune, "same-trig")
+        assert approvals.reserve_auto(s, ada, dune, "same-trig") == first
+        try:
+            approvals.reserve_auto(s, ada, heat, "same-trig")
+            raise AssertionError("a different title reused the reservation")
+        except approvals.RequestError as e:
+            assert e.status == 409, e
+        try:
+            approvals.reserve_auto(s, bea, dune, "same-trig")
+            raise AssertionError("a different profile reused the reservation")
+        except approvals.RequestError as e:
+            assert e.status == 409, e
+        other = approvals.reserve_auto(s, ada, heat, "other-trig")
+        approvals.finish_auto(s, first, False)
+        row = s.state.db.execute("SELECT status FROM request_queue WHERE id=?", (other,)).fetchone()
+        assert row and row[0] == "sending", row
+        leftover = s.state.db.execute("SELECT req_id FROM auto_fetch_quota WHERE trigger=?", ("other-trig",)).fetchone()
+        assert leftover and leftover[0] == other, leftover
+        approvals.finish_auto(s, other, True)
+        s.settings.update({"request_limit_day": 0})
+
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
         prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
         os.environ["ORAMA_IMPORT_PLEX_TOKEN"] = "import-plex-token"
