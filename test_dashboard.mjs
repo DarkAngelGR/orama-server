@@ -1151,6 +1151,9 @@ assert($("#hhGate").classList.contains("hidden"),
 assert(fetchLog.some(x => x.path === "/api/tv/watchlist/session"),
   "A Movie Night 403 must confirm the Jellyfin session before keeping the dashboard signed in");
 
+assert(js.includes('api("/api/plex/pin/" + pin.id, {method:"POST"})'),
+  "Plex PIN completion must be a POST so a foreign page cannot finish sign-in with GET");
+
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
 console.log("dashboard tests OK");

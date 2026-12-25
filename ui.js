@@ -340,7 +340,7 @@ async function login() {
   const until = Date.now() + 10*60*1000;
   while (Date.now() < until) {
     await new Promise(r => setTimeout(r, 2000));
-    const res = await api("/api/plex/pin/" + pin.id);
+    const res = await api("/api/plex/pin/" + pin.id, {method:"POST"});
     if (res.done) { if (win && !win.closed) win.close(); refresh(); return; }
     if (res.error) { msg.textContent = res.error; return; }
   }

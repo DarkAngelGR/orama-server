@@ -358,7 +358,7 @@ def fetch_bazarr_media(cfg, kind, arr_id):
         url, params = base + "/api/movies", [("radarrid[]", arr_id)]
     else:
         url, params = base + "/api/episodes", [("episodeid[]", arr_id)]
-    r = requests.get(url, params=params, headers=headers, timeout=30)
+    r = requests.get(url, params=params, headers=headers, timeout=30, allow_redirects=False)
     if r.status_code >= 400:
         raise LookupError("Bazarr media lookup failed")
     payload = r.json() if hasattr(r, "json") else {}

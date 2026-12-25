@@ -2,6 +2,7 @@ import json, os, re, tempfile
 import urllib.parse
 import requests
 import app
+app.AUTH_FAIL_LIMIT = 10_000  # the suite shares 127.0.0.1; the throttle test restores the real cap
 import watchlist
 import discovery
 import household
@@ -51,7 +52,7 @@ sonarr_series, radarr_movies = [{"id": 1, "tvdbId": 999, "tags": []}], []
 tags = {}
 
 
-def fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     m = re.search(r"/api/v3/(series|movie)/(\d+)$", url)
     if m and method in ("DELETE", "PUT"):
         coll = sonarr_series if m.group(1) == "series" else radarr_movies
@@ -180,8 +181,8 @@ assert "Sign in with Plex" in skipped["skipped"], skipped
 assert "Sign in" in call("/api/status")["problem"]
 pin = call("/api/plex/pin", {})
 assert pin["id"] == 4242 and "clientID=" in pin["url"] and "code=abcd" in pin["url"]
-assert call(f"/api/plex/pin/{pin['id']}") == {"done": False}
-done = call(f"/api/plex/pin/{pin['id']}")
+assert call(f"/api/plex/pin/{pin['id']}", {}) == {"done": False}
+done = call(f"/api/plex/pin/{pin['id']}", {})
 assert done["done"] and done["account"]["username"] == "aggelos"
 assert s.settings.all()["plex_token"] == "tok-from-pin"
 pub = call("/api/settings")
@@ -306,7 +307,7 @@ assert raw("/api/tv/delete", "OPTIONS", {"Origin": "https://evil.example"})[0] =
 assert "Access-Control-Allow-Origin" not in raw("/api/tv", headers={"Origin": "https://evil.example"})[1]
 assert raw("/api/settings", headers={"Host": "evil.example:8789"})[0] == 403          # DNS rebinding
 assert raw("/health", headers={"Host": "evil.example"})[0] == 200
-assert raw("/api/tv/sync", "POST", {"Origin": "file://"})[0] == 202                   # Orama on the TV
+assert raw("/api/tv/sync", "POST", {"Origin": "file://", "Content-Type": "application/json"})[0] == 202  # Orama on the TV
 assert raw("/api/tv/sync", "OPTIONS", {"Origin": "null"})[1].get("Access-Control-Allow-Origin") == "null"
 assert raw("/api/tv", headers={"Origin": "http://192.168.1.20:8800"})[1].get("Access-Control-Allow-Origin") == "http://192.168.1.20:8800"
 assert raw("/api/settings", headers={"Host": "nas.local:8789"})[0] == 200
@@ -328,7 +329,7 @@ srv2.shutdown()
 
 # --- download progress for FlexPlex: Radarr + Sonarr queues, grouped, plus "searching"
 prev = requests.Session.request
-def queue_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def queue_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     if url.endswith(":7878/api/v3/queue"):
         assert params["includeMovie"] == "true"
         return Resp(body={"records": [
@@ -367,7 +368,7 @@ assert raw("/api/tv/queue")[1].get("Access-Control-Allow-Origin") == "*"
 requests.Session.request = prev
 # --- a movie's collection for FlexPlex (from Radarr)
 prev2 = requests.Session.request
-def coll_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def coll_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     if url.endswith(":7878/api/v3/movie") and params and "tmdbId" in params:
         db = {155: {"tmdbId": 155, "title": "The Dark Knight", "hasFile": True, "monitored": True, "collection": {"title": "The Dark Knight Collection", "tmdbId": 263}},
               272: {"tmdbId": 272, "title": "Batman Begins", "hasFile": True, "monitored": True},
@@ -400,7 +401,7 @@ requests.Session.request = prev2
 # --- deleting from a TV: Radarr/Sonarr delete with files, and it stays deleted
 prev3 = requests.Session.request
 deleted = []
-def del_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def del_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     if method == "DELETE":
         deleted.append((url.split("/api/v3")[1], dict(params or {})))
         return Resp(body={})
@@ -445,7 +446,7 @@ requests.Session.request = prev3
 prev4 = requests.Session.request
 prev_get, prev_post = requests.get, requests.post
 bz = {"posted": None}
-def tv4_fake(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
+def tv4_fake(self, method, url, params=None, json=None, headers=None, timeout=None, data=None, **kw):
     if url.endswith(":7878/api/v3/movie"):
         movies = [{"id": 31, "tmdbId": 27205, "imdbId": "tt1375666", "title": "Inception"}]
         if params and "tmdbId" in params:
@@ -471,7 +472,7 @@ def tv4_fake(self, method, url, params=None, json=None, headers=None, timeout=No
             {"seasonNumber": 4, "episodeNumber": 3, "title": "Got it", "airDateUtc": "2026-10-26T01:00:00Z", "hasFile": True,
              "series": {"title": "The Bear", "tvdbId": 2}}])
     return prev4(self, method, url, params=params, json=json, headers=headers, timeout=timeout)
-def bz_get(url, params=None, headers=None, timeout=None):
+def bz_get(url, params=None, headers=None, timeout=None, **kw):
     assert headers["X-API-KEY"] == "bzkey"
     if url.endswith("/api/providers/movies"):
         assert params == {"radarrid": 31}
@@ -551,7 +552,7 @@ print("anime tests OK")
 
 # --- TV lookups and requests (for Jellyfin, which has no Watchlist)
 prev_fake = requests.Session.request
-def look_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def look_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     if url.endswith("/movie/lookup") and method == "GET":
         calls.append((method, url, params, json))
         return Resp(body=[
@@ -601,7 +602,7 @@ print("tv lookup/request tests OK")
 # --- Discover rows: Radarr's discover (no key) + TMDB trending shows (with a key)
 prev_fake = requests.Session.request
 tmdb_calls = []
-def disc_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+def disc_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
     if url.endswith("/importlist/movie"):
         assert params == {"includeRecommendations": "true", "includeTrending": "true", "includePopular": "true"}, params
         return Resp(body=[
@@ -740,7 +741,7 @@ def acquisition_tests(directory):
     syncer = app.Syncer(directory)
     state = {"space": 100 * 1024**3, "queued": False, "timeout": False, "commands": [], "writes": [], "disable_at_disk_check": False}
 
-    def acquisition_fake(self, method, url, params=None, json=None, headers=None, timeout=None):
+    def acquisition_fake(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
         if url.endswith("/rootfolder") and ":7878" in url:
             if state["disable_at_disk_check"]:
                 syncer.settings.update({"auto_fetch": False})
@@ -994,7 +995,7 @@ assert act_copy == s.action
 assert act_copy["deleted"] is not s.action["deleted"]
 
 # 9. Upstream malformed response handling
-def bz_test_get(url, params=None, headers=None, timeout=None):
+def bz_test_get(url, params=None, headers=None, timeout=None, **kw):
     if "/api/providers/movies" in url:
         return Resp(body={"data": [{"language": "en", "score": "not_a_num", "provider": "p1"}]})
     return Resp(body=[])
@@ -2158,7 +2159,7 @@ def subtitle_shape_tests():
             })
             release = "Movie.2020.1080p.BluRay"
 
-            def fake_get(url, params=None, headers=None, timeout=None):
+            def fake_get(url, params=None, headers=None, timeout=None, **kw):
                 return Resp(body={"data": [{
                     "provider": "opensubtitles", "language": "en", "score": 10,
                     "release_info": release, "subtitle": "P",
@@ -4424,7 +4425,7 @@ def ready_server_tests():
             posted = []
             greek_ready = {"on": False}
 
-            def fake_get(url, params=None, headers=None, timeout=None):
+            def fake_get(url, params=None, headers=None, timeout=None, **kw):
                 if url.endswith("/api/movies"):
                     status_subs = ([{"code2": "el", "forced": False}] if greek_ready["on"]
                                    else [])
@@ -4526,7 +4527,7 @@ def ready_server_tests():
             # bounded retries + backoff, then unavailable
             sy.settings.update({"dry_run": False, "subtitle_retry_max": 2})
             ready.enqueue(sy.state, "movie", 999, title="Nope", max_attempts=2, now=now)
-            def empty_get(url, params=None, headers=None, timeout=None):
+            def empty_get(url, params=None, headers=None, timeout=None, **kw):
                 if url.endswith("/api/movies"):
                     return Resp(body={"data": [{"radarrId": 31, "sceneName": "Nope.2020.1080p.WEB-DL-GRP",
                                                 "subtitles": [], "missing_subtitles": [{"code2": "el"}]}]})
@@ -4673,7 +4674,7 @@ def ready_server_tests():
                 "dry_run": False, "jellyfin_api_key": "jf-secret-key-31",
             })
             posted = []
-            def fake_get(url, params=None, headers=None, timeout=None):
+            def fake_get(url, params=None, headers=None, timeout=None, **kw):
                 if "/api/movies" in url and "/providers/" not in url:
                     return Resp(body={"data": [{"radarrId": 7, "sceneName": "No.Greek.2020.2160p.WEB-DL-GRP",
                                                 "subtitles": [], "missing_subtitles": [{"code2": "el"}]}]})
@@ -4890,7 +4891,7 @@ def discovery_tests():
                 return Resp(body={"tvdb_id": 1})
             raise AssertionError("unexpected TMDB " + url)
 
-        def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
+        def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None, **kw):
             if method in ("POST", "PUT", "DELETE"):
                 arr_writes.append((method, url, json))
             if url.endswith("/calendar") and ":8989" in url:
@@ -5237,7 +5238,7 @@ def household_tests():
     prev_jf = os.environ.get("JELLYFIN_URL")
     os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf.server_port}"
 
-    def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None):
+    def arr_req(self, method, url, params=None, json=None, headers=None, timeout=None, data=None, **kw):
         if method in ("POST", "PUT", "DELETE"):
             arr_writes.append((method, url, json))
         return Resp(body=[])
@@ -5874,6 +5875,203 @@ def household_tests():
 
 
 household_tests()
+
+
+def security_hardening_tests():
+    import hashlib
+    import io
+    import socket
+    import stat
+    from unittest.mock import patch
+
+    # CSRF: another website, including another LAN origin, cannot mutate.
+    assert raw("/api/sync", "POST", {"Origin": "http://192.168.1.20:8800",
+                                     "Content-Type": "application/json"})[0] == 403
+    assert raw("/api/sync", "POST", {"Origin": "null"})[0] == 403
+    assert raw("/api/sync", "POST", {"Origin": "null", "Content-Type": "text/plain"})[0] == 403
+    assert raw("/api/tv/sync", "POST", {"Origin": "null", "Content-Type": "application/json"})[0] == 202
+    assert raw("/api/sync", "POST", {"Content-Type": "application/json"})[0] == 202
+    host = urllib.parse.urlparse(base).netloc
+    assert raw("/api/sync", "POST", {"Origin": "http://" + host, "Host": host,
+                                     "Content-Type": "application/json"})[0] == 202
+    os.environ["ALLOWED_HOSTS"] = "sync.example.com"
+    try:
+        assert raw("/api/sync", "POST", {"Origin": "https://sync.example.com",
+                                         "Host": "sync.example.com",
+                                         "Content-Type": "application/json"})[0] == 202
+        assert raw("/api/sync", "POST", {"Origin": "https://evil.example",
+                                         "Host": "sync.example.com",
+                                         "Content-Type": "application/json"})[0] == 403
+        assert raw("/api/sync", "POST", {"Origin": "https://sync.example.com:8443",
+                                         "Host": "sync.example.com",
+                                         "Content-Type": "application/json"})[0] == 403
+    finally:
+        del os.environ["ALLOWED_HOSTS"]
+    try:
+        urllib.request.urlopen(base + f"/api/plex/pin/{pin['id']}")
+        raise AssertionError("GET must not complete Plex sign-in")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
+
+    # Saved Arr keys stay bound to the URL they were saved for.
+    try:
+        call("/api/test/sonarr", {"url": "http://evil.example:8989", "api_key": ""})
+        raise AssertionError("blank key must not follow a new URL")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    saved_url = s.settings.all()["sonarr_url"]
+    saved_key = s.settings.all()["sonarr_api_key"]
+    try:
+        call("/api/settings", {"sonarr_url": "http://evil.example:8989", "sonarr_api_key": ""})
+        raise AssertionError("saving a new URL with a blank key must fail")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    assert s.settings.all()["sonarr_url"] == saved_url and s.settings.all()["sonarr_api_key"] == saved_key
+    try:
+        call("/api/settings", {"sonarr_url": "http://user:secret@localhost:8989"})
+        raise AssertionError("embedded URL credentials must be rejected")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    assert s.settings.all()["sonarr_url"] == saved_url
+
+    seen = {}
+    prev_req = requests.Session.request
+
+    def spy(self, method, url, params=None, json=None, headers=None, timeout=None, **kw):
+        seen["allow_redirects"] = kw.get("allow_redirects")
+        return prev_req(self, method, url, params=params, json=json, headers=headers, timeout=timeout, **kw)
+
+    requests.Session.request = spy
+    try:
+        app.Arr("Sonarr", type("C", (), {"url": saved_url, "api_key": saved_key,
+                                         "quality_profile": "", "root_folder": ""})()).get("/system/status")
+    finally:
+        requests.Session.request = prev_req
+    assert seen.get("allow_redirects") is False
+
+    # Data directory and database files are owner-only when the filesystem allows it.
+    with tempfile.TemporaryDirectory() as td:
+        os.chmod(td, 0o755)
+        sy = app.Syncer(td)
+        try:
+            mode_dir = stat.S_IMODE(os.stat(td).st_mode)
+            db = os.path.join(td, "watchlist-sync.db")
+            mode_db = stat.S_IMODE(os.stat(db).st_mode)
+            if mode_dir != 0o700 or mode_db != 0o600:
+                # Some filesystems ignore chmod; creation must still succeed.
+                assert os.path.isdir(td) and os.path.isfile(db)
+            else:
+                assert mode_dir == 0o700 and mode_db == 0o600
+        finally:
+            sy.state.db.close()
+
+    handler = app.make_handler(s, "")
+    assert handler.timeout == app.REQUEST_READ_TIMEOUT
+
+    # Auth throttle: repeated failures are limited, a correct password still works.
+    app.AUTH_FAIL_LIMIT = 8
+    app._auth_fails.clear()
+    srv_auth = app.BoundedThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, "throttle-pw"))
+    threading.Thread(target=srv_auth.serve_forever, daemon=True).start()
+    try:
+        auth_base = f"http://127.0.0.1:{srv_auth.server_port}"
+        last = None
+        for _ in range(8):
+            last = raw("/api/status", server=auth_base)[0]
+        assert last == 429, last
+        good = {"Authorization": "Basic " + b64.b64encode(b"tv:throttle-pw").decode()}
+        assert raw("/api/status", headers=good, server=auth_base)[0] == 200
+    finally:
+        srv_auth.shutdown()
+        app.AUTH_FAIL_LIMIT = 10_000
+        app._auth_fails.clear()
+
+    # Cap concurrent request threads.
+    started = threading.Event()
+    release = threading.Event()
+
+    class Slow(app.BaseHTTPRequestHandler):
+        timeout = app.REQUEST_READ_TIMEOUT
+
+        def do_GET(self):
+            started.set()
+            release.wait(2)
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *a):
+            pass
+
+    held = app.BoundedThreadingHTTPServer(("127.0.0.1", 0), Slow, max_threads=1)
+    threading.Thread(target=held.serve_forever, daemon=True).start()
+    try:
+        def hit():
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{held.server_port}/", timeout=2).read()
+            except Exception:
+                pass
+        t = threading.Thread(target=hit, daemon=True)
+        t.start()
+        assert started.wait(2)
+        refused = False
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{held.server_port}/", timeout=0.4)
+        except Exception:
+            refused = True
+        assert refused
+        release.set()
+        t.join(2)
+    finally:
+        release.set()
+        held.shutdown()
+
+    # WGT download cap and GitHub digest, when the API supplies one.
+    with tempfile.TemporaryDirectory() as td:
+        sy = app.Syncer(td)
+        sy.settings.update({"tv_ip": "10.0.0.8"})
+        up = sy.updater
+        blob = b"wgt-bytes"
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        latest = {"version": "1.2.3", "asset": "http://example/a.wgt", "asset_name": "a.wgt",
+                  "size": len(blob), "digest": digest}
+
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        up.certificate_covers_tv = lambda: True
+        up.a2s = lambda *a, **k: (0, {"ok": True}, "")
+        try:
+            with patch.object(up, "github", return_value=FakeResp(blob)):
+                try:
+                    up.do_install(latest)
+                except app.InstallError as e:
+                    # config.xml check runs after digest; digest itself must pass.
+                    assert "digest" not in str(e)
+            bad = dict(latest, digest="sha256:" + ("0" * 64))
+            with patch.object(up, "github", return_value=FakeResp(blob)):
+                try:
+                    up.do_install(bad)
+                    raise AssertionError("digest mismatch must fail")
+                except app.InstallError as e:
+                    assert "digest" in str(e)
+            huge = dict(latest, size=app.WGT_MAX + 1, digest="")
+            try:
+                up.do_install(huge)
+                raise AssertionError("oversize package must fail")
+            except app.InstallError as e:
+                assert "too large" in str(e)
+        finally:
+            sy.state.db.close()
+
+    print("security hardening tests OK")
+
+
+security_hardening_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

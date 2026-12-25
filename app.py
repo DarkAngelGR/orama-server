@@ -178,6 +178,9 @@ _INT_LO = {
 }
 _FLOAT_LO = {"check_hours": 0.25}
 _FLOAT_HI = {"check_hours": 168}
+URL_FIELDS = ("sonarr_url", "radarr_url", "bazarr_url", "ntfy_url", "discord_webhook")
+ARR_URL_KEYS = (("sonarr_url", "sonarr_api_key"), ("radarr_url", "radarr_api_key"),
+                ("bazarr_url", "bazarr_api_key"))
 
 
 def cast(typ, v, default=None, hi=None, lo=None):
@@ -196,6 +199,44 @@ def cast(typ, v, default=None, hi=None, lo=None):
             n = max(lo, n)
         return min(n, hi) if hi is not None else n
     return str(v if v is not None else "").strip()
+
+
+def url_embeds_credentials(url):
+    text = str(url or "").strip()
+    if not text:
+        return False
+    try:
+        parts = urlparse(text)
+    except ValueError:
+        return False
+    return bool(parts.username or parts.password)
+
+
+def _norm_service_url(url):
+    return str(url or "").strip().rstrip("/")
+
+
+def private_dir(path):
+    """Create path as owner-only, and tighten an existing directory when the filesystem allows."""
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def private_file(path):
+    try:
+        if os.path.isfile(path):
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def private_sqlite(path):
+    private_file(path)
+    private_file(path + "-wal")
+    private_file(path + "-shm")
 
 
 class Settings:
@@ -234,6 +275,18 @@ class Settings:
 
     def update(self, changes):
         saved = self._saved()
+        current = self.all()
+        for url_key, key_key in ARR_URL_KEYS:
+            if url_key not in changes:
+                continue
+            new_url = _norm_service_url(changes.get(url_key))
+            old_url = _norm_service_url(current.get(url_key))
+            new_key = changes.get(key_key)
+            if new_url and new_url != old_url and new_key in (None, ""):
+                raise ValueError("Enter the API key again after changing the URL")
+        for k in URL_FIELDS:
+            if k in changes and url_embeds_credentials(changes.get(k)):
+                raise ValueError("URLs must not include a username or password")
         for k, v in changes.items():
             if k not in FIELDS:
                 continue
@@ -315,7 +368,7 @@ class Config:
 # --------------------------------------------------------------------------- state
 class State:
     def __init__(self, path):
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        private_dir(os.path.dirname(path) or ".")
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.lock = threading.Lock()
         with self.lock:
@@ -328,6 +381,7 @@ class State:
                 self.db.execute("PRAGMA busy_timeout=5000")
             except Exception:
                 pass
+            private_sqlite(path)
             with self.db:
                 self.db.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)")
                 self.db.execute("CREATE TABLE IF NOT EXISTS guid_cache (rating_key TEXT PRIMARY KEY, guids TEXT)")
@@ -374,6 +428,7 @@ class State:
                 lists.ensure_table(self.db)
                 avail.ensure_table(self.db)
                 approvals.ensure_table(self.db)
+        private_sqlite(path)
 
     def get(self, k, default=None):
         with self.lock:
@@ -721,6 +776,9 @@ def request(session, method, url, retries=4, **kw):
     headers.setdefault("User-Agent", UA)
     kw["headers"] = headers
     kw.setdefault("timeout", 30)
+    session_headers = getattr(session, "headers", None) or {}
+    if any(str(k).lower() == "x-api-key" for k in session_headers):
+        kw["allow_redirects"] = False
     r = None
     for attempt in range(retries + 1):
         try:
@@ -1642,7 +1700,8 @@ def is_anime(series):
 
 
 def bazarr_probe(url, key):
-    r = requests.get(url.rstrip("/") + "/api/system/status", headers={"X-API-KEY": key}, timeout=15)
+    r = requests.get(url.rstrip("/") + "/api/system/status", headers={"X-API-KEY": key}, timeout=15,
+                     allow_redirects=False)
     r.raise_for_status()
     data = r.json().get("data", {})
     return {"version": data.get("bazarr_version")}
@@ -1652,6 +1711,7 @@ def bazarr_probe(url, key):
 class Syncer:
     def __init__(self, data_dir):
         self.data_dir = data_dir
+        private_dir(data_dir)
         self.state = State(os.path.join(data_dir, "watchlist-sync.db"))
         self.settings = Settings(self.state)
         self.updater = Updater(data_dir, self.settings)
@@ -2232,7 +2292,7 @@ class Syncer:
     def _probe_service(self, url, headers):
         started = time.perf_counter()
         try:
-            res = requests.get(url, headers=headers or {}, timeout=3)
+            res = requests.get(url, headers=headers or {}, timeout=3, allow_redirects=False)
         except requests.RequestException:
             return {"status": "down", "latency_ms": None}
         latency = int((time.perf_counter() - started) * 1000)
@@ -3115,7 +3175,7 @@ class Syncer:
         base, secret = target
         response = requests.get(base + "/v1/stats",
                                 headers={"Authorization": "Bearer " + secret},
-                                timeout=(2, 5))
+                                timeout=(2, 5), allow_redirects=False)
         response.raise_for_status()
         return response.json()
 
@@ -3133,7 +3193,7 @@ class Syncer:
         response = requests.post(base + "/v1/event",
                                  json={"event": event, "source": source, "count": count},
                                  headers={"Authorization": "Bearer " + secret},
-                                 timeout=(2, 5))
+                                 timeout=(2, 5), allow_redirects=False)
         response.raise_for_status()
         return {"ok": True}
 
@@ -3248,7 +3308,7 @@ class Syncer:
                                      json={"items": list(choices.values()), "diversity": diversity,
                                            "query": query, "mood": mood},
                                      headers={"Authorization": "Bearer " + secret},
-                                     timeout=(2, 5))
+                                     timeout=(2, 5), allow_redirects=False)
             response.raise_for_status()
             result = response.json()
             if result.get("personalized") is not True or not isinstance(result.get("items"), list):
@@ -3316,7 +3376,8 @@ class Syncer:
         base, secret = target
         response = requests.post(base + "/v1/feedback",
                                  json={"kind": kind, "id": number, "action": action},
-                                 headers={"Authorization": "Bearer " + secret}, timeout=(2, 5))
+                                 headers={"Authorization": "Bearer " + secret}, timeout=(2, 5),
+                                 allow_redirects=False)
         response.raise_for_status()
         return {"ok": True}
 
@@ -3792,7 +3853,7 @@ class Syncer:
         target = self._subtitle_target(cfg, kind, tmdb, tvdb, imdb, season, episode)
         path = "/api/providers/movies" if kind == "movie" else "/api/providers/episodes"
         params = {"radarrid": target["radarrid"]} if kind == "movie" else {"episodeid": target["episodeid"]}
-        r = requests.get(base + path, params=params, headers=headers, timeout=150)
+        r = requests.get(base + path, params=params, headers=headers, timeout=150, allow_redirects=False)
         if r.status_code in (401, 403):
             raise LookupError("Bazarr rejected the API key")
         if r.status_code >= 400:
@@ -3855,7 +3916,7 @@ class Syncer:
         pick = entry["results"][index]
         path = "/api/providers/movies" if entry["kind"] == "movie" else "/api/providers/episodes"
         form = dict(pick["_post"], **{k: str(v) for k, v in entry["target"].items()})
-        r = requests.post(base + path, data=form, headers=headers, timeout=150)
+        r = requests.post(base + path, data=form, headers=headers, timeout=150, allow_redirects=False)
         if r.status_code >= 400:
             raise LookupError("Bazarr couldn't download it: " + (r.text.strip().strip('"')[:200] or f"HTTP {r.status_code}"))
         log.info("Downloaded %s subtitles from %s (from a TV)", pick["language"], pick["provider"])
@@ -4109,7 +4170,8 @@ class Syncer:
         for task in tasks:
             try:
                 r = requests.post(url, params={"taskid": task},
-                                  headers={"X-API-KEY": cfg.bazarr_key}, timeout=30)
+                                  headers={"X-API-KEY": cfg.bazarr_key}, timeout=30,
+                                  allow_redirects=False)
                 r.raise_for_status()
                 log.info("Bazarr: triggered %s", task)
             except Exception as e:
@@ -4278,6 +4340,47 @@ def origin_allowed(origin, host_header):
     return (u.hostname or "") == (own or "") or _private_host(u.hostname)
 
 
+def _host_key(host_header):
+    parsed = urlparse("//" + (host_header or ""))
+    hostname = (parsed.hostname or "").strip("[]").lower()
+    return hostname, parsed.port
+
+
+def origin_matches_host(origin, host_header):
+    """Same host as this request. Ignore scheme: HTTPS at the proxy is HTTP here."""
+    u = urlparse(origin or "")
+    if u.scheme not in ("http", "https") or not u.hostname:
+        return False
+    origin_host = u.hostname.strip("[]").lower()
+    host, host_port = _host_key(host_header)
+    if not host or origin_host != host:
+        return False
+    origin_port = u.port if u.port is not None else (443 if u.scheme == "https" else 80)
+    if host_port is None:
+        # HTTPS reverse proxies usually forward Host without a port.
+        return origin_port in (80, 443)
+    return origin_port == host_port
+
+
+def tv_web_origin(origin):
+    """Samsung TV app pages run from file://, so browsers send Origin null or file:."""
+    if not origin or origin == "null":
+        return True
+    return urlparse(origin).scheme == "file"
+
+
+def command_origin_allowed(origin, host_header, content_type="", method="POST"):
+    """Mutations: this page, curl/scripts, or the TV app. Not another website."""
+    if not origin:
+        return True
+    if tv_web_origin(origin) and origin:
+        if method == "OPTIONS":
+            return True
+        ctype = (content_type or "").split(";", 1)[0].strip().lower()
+        return ctype == "application/json"
+    return origin_matches_host(origin, host_header)
+
+
 # --------------------------------------------------------------------------- tv updater
 # Ported from the standalone Orama installer. State stays in DATA_DIR/state.json
 # and the certificate stays in DATA_DIR/apps2samsung/Certificate, so an old
@@ -4287,6 +4390,7 @@ LOG_MAX = 200
 CERT_ZIP_MAX = 8 * 1024 * 1024
 CERT_FILES_MAX = 40
 CERT_UNPACK_MAX = 16 * 1024 * 1024
+WGT_MAX = 64 * 1024 * 1024
 _REPO_OK = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 
 
@@ -4368,11 +4472,12 @@ class Updater:
         }
 
     def save(self):
-        os.makedirs(self.data_dir, exist_ok=True)
+        private_dir(self.data_dir)
         tmp = self.state_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(self.data, f, indent=1)
         os.replace(tmp, self.state_file)
+        private_file(self.state_file)
 
     def update(self, **kw):
         with self.lock:
@@ -4487,6 +4592,7 @@ class Updater:
             "asset": asset.get("url") or asset.get("browser_download_url"),
             "asset_name": asset.get("name"),
             "size": asset.get("size", 0),
+            "digest": str(asset.get("digest") or ""),
         }
         self.update(latest=latest, checked_at=now_iso(), check_error="")
         return latest
@@ -4621,11 +4727,35 @@ class Updater:
         os.makedirs(self.work)
         wgt = os.path.join(self.work, f"Orama-{version}.wgt")
         self.log_line(f"downloading {latest['asset_name']}")
+        claimed = latest.get("size") or 0
+        try:
+            claimed = int(claimed)
+        except (TypeError, ValueError):
+            claimed = 0
+        if claimed > WGT_MAX:
+            raise InstallError("the release package is too large")
+        digest = hashlib.sha256()
+        written = 0
         try:
             with self.github(latest["asset"], accept="application/octet-stream", timeout=120) as r, open(wgt, "wb") as f:
-                shutil.copyfileobj(r, f)
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > WGT_MAX:
+                        raise InstallError("the release package is too large")
+                    digest.update(chunk)
+                    f.write(chunk)
+        except InstallError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise InstallError(f"download failed ({getattr(e, 'reason', e)})")
+        expected = str(latest.get("digest") or "").strip().lower()
+        if expected:
+            want = expected.split(":", 1)[-1]
+            if digest.hexdigest() != want:
+                raise InstallError("the release package digest does not match")
         try:
             with zipfile.ZipFile(wgt) as z:
                 if z.namelist().count("config.xml") != 1 or z.getinfo("config.xml").file_size > 256 * 1024:
@@ -4823,6 +4953,8 @@ def make_handler(syncer, ui_password):
         page = f.read()
 
     class H(BaseHTTPRequestHandler):
+        timeout = REQUEST_READ_TIMEOUT
+
         def _clean_path(self):
             return posixpath.normpath(urlparse(self.path).path)
 
@@ -4887,7 +5019,9 @@ def make_handler(syncer, ui_password):
                 self._send(403, {"error": "Unknown host name: open this by its IP address, or add the "
                                           "name to ALLOWED_HOSTS"})
                 return False
-            if command and not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+            if command and not command_origin_allowed(
+                    self.headers.get("Origin"), self.headers.get("Host"),
+                    self.headers.get("Content-Type"), self.command):
                 self._send(403, {"error": "Request from another website refused"})
                 return False
             return True
@@ -4913,6 +5047,14 @@ def make_handler(syncer, ui_password):
                         return True
                 except Exception:
                     pass
+            ip = client_ip(self)
+            note_auth_failure(ip)
+            if auth_failures_exceeded(ip):
+                self.send_response(429)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                return False
             self.send_response(401)
             origin = self.headers.get("Origin")
             host = self.headers.get("Host") or ""
@@ -5237,23 +5379,6 @@ def make_handler(syncer, ui_password):
             m = re.fullmatch(r"/api/users/([^/]+)/plan", p)
             if m:
                 return self._send(200, syncer.deletion_plan(unquote(m.group(1)).strip()[:100]))
-            m = re.fullmatch(r"/api/plex/pin/(\d+)", p)
-            if m:
-                try:
-                    token = plex_check_pin(syncer.client_id, m.group(1))
-                except Exception as e:
-                    return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
-                if not token:
-                    return self._send(200, {"done": False})
-                try:
-                    acct = plex_account(syncer.client_id, token)
-                except Exception as e:
-                    return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
-                syncer.settings.update({"plex_token": token})
-                syncer.state.set("plex_account", json.dumps(acct))
-                log.info("Signed in to Plex as %s", acct.get("username", "?"))
-                syncer.wake.set()
-                return self._send(200, {"done": True, "account": acct})
             self._send(404, {"error": "not found"})
 
         def _static(self, rel, ctype):
@@ -5482,6 +5607,23 @@ def make_handler(syncer, ui_password):
                     return self._send(200, plex_create_pin(syncer.client_id))
                 except Exception as e:
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets(), prefix="Could not reach plex.tv: ")})
+            m = re.fullmatch(r"/api/plex/pin/(\d+)", p)
+            if m:
+                try:
+                    token = plex_check_pin(syncer.client_id, m.group(1))
+                except Exception as e:
+                    return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
+                if not token:
+                    return self._send(200, {"done": False})
+                try:
+                    acct = plex_account(syncer.client_id, token)
+                except Exception as e:
+                    return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
+                syncer.settings.update({"plex_token": token})
+                syncer.state.set("plex_account", json.dumps(acct))
+                log.info("Signed in to Plex as %s", acct.get("username", "?"))
+                syncer.wake.set()
+                return self._send(200, {"done": True, "account": acct})
             if p == "/api/plex/logout":
                 syncer.settings.update({"plex_token": ""})
                 syncer.state.set("plex_account", "null")
@@ -5489,7 +5631,10 @@ def make_handler(syncer, ui_password):
                 return self._send(200, {"ok": True})
             if p == "/api/settings":
                 body.pop("plex_token", None)  # only the sign-in flow sets this
-                syncer.settings.update(body)
+                try:
+                    syncer.settings.update(body)
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
                 syncer.wake.set()
                 return self._send(200, syncer.settings.public())
             if p in ("/api/cleanup/keep", "/api/cleanup/unkeep"):
@@ -5527,7 +5672,13 @@ def make_handler(syncer, ui_password):
                 svc = m.group(1)
                 cur = syncer.settings.all()
                 url = str(body.get("url") or cur[f"{svc}_url"]).strip()[:500]
-                key = str(body.get("api_key") or cur[f"{svc}_api_key"]).strip()[:200]
+                key = str(body.get("api_key") or "").strip()[:200]
+                if url_embeds_credentials(url):
+                    return self._send(400, {"error": "URLs must not include a username or password"})
+                if not key:
+                    if _norm_service_url(url) != _norm_service_url(cur[f"{svc}_url"]):
+                        return self._send(400, {"error": "Enter the API key again after changing the URL"})
+                    key = str(cur[f"{svc}_api_key"] or "").strip()[:200]
                 if not (url and key):
                     return self._send(400, {"error": "URL and API key are required"})
                 try:
@@ -6062,6 +6213,72 @@ FONT_FILES = {
 }
 
 
+# Inbound sockets should not sit forever, and a flood of clients must not spawn
+# unbounded threads. Auth failures are counted per peer address; a correct
+# password is always accepted so a shared reverse-proxy address cannot lock
+# the household out.
+REQUEST_READ_TIMEOUT = 30
+MAX_REQUEST_THREADS = 64
+AUTH_FAIL_LIMIT = 8
+AUTH_FAIL_WINDOW = 60
+_auth_fails = {}
+_auth_fail_lock = threading.Lock()
+
+
+def client_ip(handler):
+    return (getattr(handler, "client_address", None) or ("?", 0))[0]
+
+
+def note_auth_failure(ip):
+    now = time.time()
+    with _auth_fail_lock:
+        times = [t for t in _auth_fails.get(ip, []) if now - t < AUTH_FAIL_WINDOW]
+        times.append(now)
+        _auth_fails[ip] = times
+        if len(_auth_fails) > 4096:
+            stale = [k for k, v in _auth_fails.items() if not v or now - v[-1] >= AUTH_FAIL_WINDOW]
+            for k in stale:
+                _auth_fails.pop(k, None)
+
+
+def auth_failures_exceeded(ip):
+    now = time.time()
+    with _auth_fail_lock:
+        times = [t for t in _auth_fails.get(ip, []) if now - t < AUTH_FAIL_WINDOW]
+        _auth_fails[ip] = times
+        return len(times) >= AUTH_FAIL_LIMIT
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, handler, max_threads=MAX_REQUEST_THREADS):
+        self._slots = threading.BoundedSemaphore(max_threads)
+        super().__init__(server_address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        thread = threading.Thread(target=self._run_request, args=(request, client_address), daemon=True)
+        thread.start()
+
+    def _run_request(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._slots.release()
+
+
 def ui_password():
     """UI_PASSWORD, or the installer's PASSWORD so an old compose file still locks the API."""
     return os.environ.get("UI_PASSWORD", "") or os.environ.get("PASSWORD", "")
@@ -6080,6 +6297,7 @@ def make_legacy_handler(updater, password):
     """Old installer paths on INSTALLER_PORT, for TVs that still call port 8790."""
 
     class Legacy(BaseHTTPRequestHandler):
+        timeout = REQUEST_READ_TIMEOUT
         server_version = f"{INSTALLER_PRODUCT}/{INSTALLER_VERSION}"
 
         def log_message(self, fmt, *args):
@@ -6114,6 +6332,17 @@ def make_legacy_handler(updater, password):
                         return True
                 except (ValueError, UnicodeDecodeError):
                     pass
+            ip = client_ip(self)
+            note_auth_failure(ip)
+            if auth_failures_exceeded(ip):
+                body = b'{"error": "too many password attempts"}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self._cors()
+                self.end_headers()
+                self.wfile.write(body)
+                return False
             self.send_response(401)
             if not urlparse(self.path).path.startswith("/api/"):
                 self.send_header("WWW-Authenticate", 'Basic realm="Orama installer"')
@@ -6127,7 +6356,9 @@ def make_legacy_handler(updater, password):
             if not host_allowed(self.headers.get("Host")):
                 self._send(403, {"error": "unknown host name: open this by its IP address, or add the name to ALLOWED_HOSTS"})
                 return False
-            if command and not origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+            if command and not command_origin_allowed(
+                    self.headers.get("Origin"), self.headers.get("Host"),
+                    self.headers.get("Content-Type"), self.command):
                 self._send(403, {"error": "request from another website refused"})
                 return False
             return True
@@ -6183,13 +6414,13 @@ def main():
     syncer = Syncer(os.environ.get("DATA_DIR", "/data"))
     password = ui_password()
     port = int(os.environ.get("PORT", os.environ.get("STATUS_PORT", "8789")))
-    srv = ThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, password))
+    srv = BoundedThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, password))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     log.info("Orama Server on http://<this-host>:%d", port)
     legacy = installer_port()
     if legacy and legacy != port:
         try:
-            leg = ThreadingHTTPServer(("0.0.0.0", legacy), make_legacy_handler(syncer.updater, password))
+            leg = BoundedThreadingHTTPServer(("0.0.0.0", legacy), make_legacy_handler(syncer.updater, password))
         except OSError:
             log.exception("Legacy updater port %s is not available", legacy)
         else:

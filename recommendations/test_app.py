@@ -1,6 +1,7 @@
 """Offline tests for watch-history grouping, ranking and API authorization."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -459,6 +460,51 @@ class HermesRankingTests(unittest.TestCase):
             result = engine.rank(self.candidates)
             self.assertEqual([i["tmdb"] for i in result["items"]], [2, 1])
             urlopen_mock.assert_not_called()
+
+
+class HardeningTests(unittest.TestCase):
+    def test_urlopen_refuses_redirects(self):
+        self.assertTrue(hasattr(ai, "_NoRedirect"))
+        handler = ai._NoRedirect()
+        req = Request("http://hermes.test/v1/chat/completions")
+        with self.assertRaises(HTTPError):
+            handler.redirect_request(req, None, 302, "Found", {}, "http://evil.example/")
+
+    def test_handler_sets_read_timeout_and_private_db(self):
+        self.assertEqual(ai.make_handler(None).timeout, ai.REQUEST_READ_TIMEOUT)
+        with tempfile.TemporaryDirectory() as temp:
+            os.chmod(temp, 0o755)
+            engine = ai.Recommender(temp, start_worker=False)
+            mode_dir = os.stat(temp).st_mode & 0o777
+            mode_db = os.stat(engine.db).st_mode & 0o777
+            if mode_dir == 0o700:
+                self.assertEqual(mode_db, 0o600)
+
+    def test_failed_bearer_is_throttled_but_correct_key_still_works(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(ai, "API_KEY", "x" * 32):
+            ai.AUTH_FAIL_LIMIT = 3
+            ai._auth_fails.clear()
+            engine = ai.Recommender(temp, start_worker=False)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), ai.make_handler(engine))
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = "http://127.0.0.1:%s/v1/rank" % srv.server_port
+                last = None
+                for _ in range(3):
+                    req = Request(url, b'{"items":[]}', {"Authorization": "Bearer bad"}, method="POST")
+                    with self.assertRaises(HTTPError) as err:
+                        urlopen(req, timeout=3)
+                    last = err.exception.code
+                self.assertEqual(last, 429)
+                req = Request(url, b'{"items":[]}', {"Authorization": "Bearer " + ai.API_KEY}, method="POST")
+                with urlopen(req, timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                ai.AUTH_FAIL_LIMIT = 8
+                ai._auth_fails.clear()
 
 
 if __name__ == "__main__":

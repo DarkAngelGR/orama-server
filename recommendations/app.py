@@ -7,7 +7,7 @@ A single explicitly configured Plex account or Jellyfin user is used per instanc
 from collections import Counter, defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request, HTTPRedirectHandler, build_opener
 from urllib.error import HTTPError
 import hashlib
 import hmac
@@ -56,7 +56,87 @@ MOODS = {
 }
 ALLOWED_EVENTS = {"served", "open", "request"}
 ALLOWED_GROUPS = {"recommended", "hidden-gems", "trending", "popular", "ai-search"}
+REQUEST_READ_TIMEOUT = 30
+MAX_REQUEST_THREADS = 32
+AUTH_FAIL_LIMIT = 8
+AUTH_FAIL_WINDOW = 60
+_auth_fails = {}
+_auth_fail_lock = threading.Lock()
 
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_opener = build_opener(_NoRedirect)
+
+
+def urlopen(req, timeout=15):
+    """Open without following redirects so credentials stay on the intended host."""
+    return _opener.open(req, timeout=timeout)
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def private_file(path):
+    try:
+        if os.path.isfile(path):
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def note_auth_failure(ip):
+    now = time.time()
+    with _auth_fail_lock:
+        times = [t for t in _auth_fails.get(ip, []) if now - t < AUTH_FAIL_WINDOW]
+        times.append(now)
+        _auth_fails[ip] = times
+
+
+def auth_failures_exceeded(ip):
+    now = time.time()
+    with _auth_fail_lock:
+        times = [t for t in _auth_fails.get(ip, []) if now - t < AUTH_FAIL_WINDOW]
+        _auth_fails[ip] = times
+        return len(times) >= AUTH_FAIL_LIMIT
+
+
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, handler, max_threads=MAX_REQUEST_THREADS):
+        self._slots = threading.BoundedSemaphore(max_threads)
+        super().__init__(server_address, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        thread = threading.Thread(target=self._run_request, args=(request, client_address), daemon=True)
+        thread.start()
+
+    def _run_request(self, request, client_address):
+        try:
+            self.finish_request(request, client_address)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._slots.release()
 
 
 def get_json(url, headers=None, timeout=15):
@@ -360,7 +440,7 @@ def metadata_score(candidate, favorite):
 
 class Recommender:
     def __init__(self, data_dir=DATA_DIR, start_worker=True):
-        os.makedirs(data_dir, exist_ok=True)
+        private_dir(data_dir)
         self.db = os.path.join(data_dir, "embeddings.sqlite3")
         with sqlite3.connect(self.db) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS hermes_rank (key TEXT PRIMARY KEY, picks TEXT NOT NULL,"
@@ -372,6 +452,9 @@ class Recommender:
             conn.execute("CREATE TABLE IF NOT EXISTS metrics (day TEXT NOT NULL, event TEXT NOT NULL,"
                          " source TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,"
                          " PRIMARY KEY(day,event,source))")
+        private_file(self.db)
+        private_file(self.db + "-wal")
+        private_file(self.db + "-shm")
         self.lock = threading.RLock()
         self.hermes_lock = threading.Lock()
         self.hermes_failed = {}
@@ -714,6 +797,8 @@ class Recommender:
 
 def make_handler(engine):
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_READ_TIMEOUT
+
         def respond(self, status, data):
             body = json.dumps(data).encode()
             self.send_response(status)
@@ -724,11 +809,22 @@ def make_handler(engine):
             self.wfile.write(body)
 
         def _authorized(self):
-            return hmac.compare_digest(self.headers.get("Authorization") or "", "Bearer " + API_KEY)
+            ok = hmac.compare_digest(self.headers.get("Authorization") or "", "Bearer " + API_KEY)
+            if ok:
+                return True
+            ip = (getattr(self, "client_address", None) or ("?", 0))[0]
+            note_auth_failure(ip)
+            self._auth_throttled = auth_failures_exceeded(ip)
+            return False
+
+        def _deny(self):
+            if getattr(self, "_auth_throttled", False):
+                return self.respond(429, {"error": "too many password attempts"})
+            return self.respond(401, {"error": "unauthorized"})
 
         def do_GET(self):
             if self.path == "/v1/stats":
-                return self.respond(200, engine.stats()) if self._authorized() else self.respond(401, {"error": "unauthorized"})
+                return self.respond(200, engine.stats()) if self._authorized() else self._deny()
             if self.path != "/health":
                 return self.respond(404, {"error": "not found"})
             with engine.lock:
@@ -741,7 +837,7 @@ def make_handler(engine):
             if self.path not in ("/v1/rank", "/v1/feedback", "/v1/event"):
                 return self.respond(404, {"error": "not found"})
             if not self._authorized():
-                return self.respond(401, {"error": "unauthorized"})
+                return self._deny()
             try:
                 length = int(self.headers.get("Content-Length") or "0")
                 if not 0 < length <= 256000:
@@ -781,6 +877,6 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     validate_config()
     engine = Recommender()
-    server = ThreadingHTTPServer((BIND_IP, PORT), make_handler(engine))
+    server = BoundedThreadingHTTPServer((BIND_IP, PORT), make_handler(engine))
     log.info("Orama AI ranking service listening on %s:%s", BIND_IP, PORT)
     server.serve_forever()
