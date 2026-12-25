@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Orama Companion</title>
+<link rel="stylesheet" href="/companion.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <svg viewBox="0 0 44 44" aria-hidden="true"><path d="M6 8l16 14-16 14zM22 8l16 14-16 14z" fill="#F5C451"/></svg>
+      <div>
+        <strong>Orama</strong>
+        <span>Companion</span>
+      </div>
+    </div>
+    <p id="who" class="who">Sign in with Jellyfin</p>
+  </header>
+
+  <main>
+    <section id="gate" class="panel">
+      <h1>Watch from your phone</h1>
+      <p class="lead">Search, save, request, vote on Movie Night, and send a title to a signed-in TV.</p>
+      <form id="login" autocomplete="off">
+        <label for="user">Jellyfin username</label>
+        <input id="user" name="username" type="text" autocomplete="username">
+        <label for="pass">Password</label>
+        <input id="pass" name="password" type="password" autocomplete="current-password">
+        <button class="primary" type="submit">Sign in</button>
+        <p id="loginMsg" class="status" role="status"></p>
+      </form>
+    </section>
+
+    <section id="app" class="hidden">
+      <section id="view-search" class="panel">
+        <h1>Search</h1>
+        <form id="searchForm" class="search">
+          <label class="sr" for="kind">Kind</label>
+          <select id="kind"><option value="movie">Movie</option><option value="show">Show</option></select>
+          <label class="sr" for="query">Title</label>
+          <input id="query" type="search" placeholder="Title or TMDB / TVDB id" enterkeyhint="search">
+          <button class="primary" type="submit">Search</button>
+        </form>
+        <p id="searchMsg" class="status" role="status"></p>
+        <div id="searchList" class="stack"></div>
+      </section>
+
+      <section id="view-list" class="panel hidden">
+        <h1>Watchlist</h1>
+        <form id="newListForm" class="search">
+          <label class="sr" for="newListName">List name</label>
+          <input id="newListName" type="text" maxlength="40" placeholder="New list name">
+          <button class="ghost" type="submit">Create list</button>
+        </form>
+        <div id="listPick" class="row-actions"></div>
+        <p id="listMsg" class="status" role="status"></p>
+        <div id="readyBox" class="stack"></div>
+        <div id="savedList" class="stack"></div>
+      </section>
+
+      <section id="view-night" class="panel hidden">
+        <h1>Movie Night</h1>
+        <div class="row-actions">
+          <button id="shareBtn" class="ghost" type="button">Share my list</button>
+          <button id="nightBtn" class="primary" type="button">Find picks</button>
+        </div>
+        <p id="nightMsg" class="status" role="status"></p>
+        <div id="nightList" class="stack"></div>
+      </section>
+
+      <section id="view-tv" class="panel hidden">
+        <h1>TV</h1>
+        <p class="lead">Send a playable title to one of your Jellyfin sessions, or pause and stop what is already playing.</p>
+        <button id="refreshTv" class="ghost" type="button">Refresh sessions</button>
+        <p id="tvMsg" class="status" role="status"></p>
+        <div id="sessionList" class="stack"></div>
+        <h2>Preferences</h2>
+        <form id="prefsForm">
+          <label for="prefAudio">Audio</label>
+          <select id="prefAudio"><option value="auto">Auto</option><option value="ell">Greek</option><option value="eng">English</option><option value="und">Original</option></select>
+          <label for="prefSubs">Subtitles</label>
+          <select id="prefSubs"><option value="ell">Greek</option><option value="eng">English</option><option value="auto">Auto</option><option value="off">Off</option></select>
+          <label for="prefQuality">Quality</label>
+          <select id="prefQuality"><option value="auto">Auto</option><option value="original">Original</option><option value="1080p">1080p</option><option value="720p">720p</option></select>
+          <button class="primary" type="submit">Save preferences</button>
+        </form>
+        <p id="prefsMsg" class="status" role="status"></p>
+      </section>
+    </section>
+  </main>
+
+  <nav id="tabs" class="tabs hidden" aria-label="Companion">
+    <button type="button" data-view="search" class="on">Search</button>
+    <button type="button" data-view="list">List</button>
+    <button type="button" data-view="night">Night</button>
+    <button type="button" data-view="tv">TV</button>
+  </nav>
+  <script src="/companion.js"></script>
+</body>
+</html>

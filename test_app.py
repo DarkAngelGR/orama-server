@@ -5,6 +5,11 @@ import app
 import watchlist
 import discovery
 import household
+import companion
+import manage
+import lists
+import avail
+import approvals
 import ready
 
 def ui_source():
@@ -2611,7 +2616,7 @@ def notify_tests():
                     self.records = []
 
                 def get(self, path, **params):
-                    assert path == "/history" and params["sortKey"] == "id"
+                    assert path == "/history" and params["sortKey"] == "date" and params["eventType"] == 3
                     return {"records": list(self.records)}
 
             def ep(i, n):
@@ -4178,7 +4183,12 @@ def native_watchlist_tests():
             copied = f.read()
         assert "watchlist.py" in copied and "ready.py" in copied and "discovery.py" in copied
         assert "household.py" in copied
-        assert app.VERSION == "3.3.0-alpha.1"
+        assert "companion.py" in copied and "companion.html" in copied
+        assert "manage.py" in copied
+        assert "lists.py" in copied
+        assert "avail.py" in copied
+        assert "approvals.py" in copied
+        assert app.VERSION == "3.8.0-alpha.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -4382,7 +4392,7 @@ def ready_server_tests():
                 def __init__(self, records):
                     self.records = records
                 def get(self, path, **params):
-                    assert path == "/history"
+                    assert path == "/history" and params.get("eventType") == 3
                     return {"records": list(self.records)}
                 def find(self, tmdb, imdb=""):
                     return {"id": 31, "tmdbId": 27205, "title": "Inception"}
@@ -5245,7 +5255,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.3.0-alpha.1"
+            assert app.VERSION == "3.8.0-alpha.1"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 
@@ -5487,6 +5497,353 @@ def household_tests():
             assert 'id="page-household"' in ui and 'id="hhShareToggle"' in ui
             assert 'id="hhNightRunBtn"' in ui and 'id="hhNightPickBtn"' in ui
             print("household tests OK")
+
+            companion.ensure_table(sy.state.db)
+            code, body = call("/api/tv/companion/sessions")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/companion/votes")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/companion/vote", {"kind": "movie", "tmdb": 27205, "vote": True})
+            assert code == 401, (code, body)
+            for tok in ("tok-kid", "tok-nopol", "tok-dis"):
+                code, body = call("/api/tv/companion/sessions", token=tok)
+                assert code == 403, (tok, code, body)
+                code, body = call("/api/tv/companion/vote", {"kind": "movie", "tmdb": 27205, "vote": True}, token=tok)
+                assert code == 403, (tok, code, body)
+
+            sessions = [{
+                "Id": "sess-ada", "UserId": "user-ada", "DeviceName": "Living Room",
+                "Client": "Orama", "UserName": "Ada", "SupportsRemoteControl": True,
+                "NowPlayingItem": {"Id": "movie-inc", "Name": "Inception"},
+                "PlayState": {"IsPaused": False},
+            }, {
+                "Id": "sess-bea", "UserId": "user-bea", "DeviceName": "Bedroom",
+                "Client": "Orama", "UserName": "Bea", "SupportsRemoteControl": True,
+            }]
+            commands = []
+
+            orig_jf = watchlist.jellyfin_call
+
+            def fake_jf(method, path, **kwargs):
+                if method == "GET" and path == "/Sessions":
+                    return sessions
+                if path.startswith("/Sessions/"):
+                    commands.append((method, path, kwargs.get("params")))
+                    return {}
+                return orig_jf(method, path, **kwargs)
+
+            with patch.object(watchlist, "jellyfin_call", side_effect=fake_jf):
+                code, listed = call("/api/tv/companion/sessions", token="tok-ada")
+                assert code == 200 and listed["ok"] is True, listed
+                assert [s["id"] for s in listed["sessions"]] == ["sess-ada"], listed
+                assert listed["sessions"][0]["now_playing"] == "Inception", listed
+                code, bad = call("/api/tv/companion/play",
+                                 {"session_id": "sess-bea", "item_id": "movie-inc"}, token="tok-ada")
+                assert code == 404, (code, bad)
+                code, played = call("/api/tv/companion/play",
+                                    {"session_id": "sess-ada", "item_id": "movie-inc"}, token="tok-ada")
+                assert code == 200 and played["ok"] is True, played
+                code, paused = call("/api/tv/companion/command",
+                                    {"session_id": "sess-ada", "command": "pause"}, token="tok-ada")
+                assert code == 200 and paused["command"] == "pause", paused
+                code, bad_cmd = call("/api/tv/companion/command",
+                                     {"session_id": "sess-ada", "command": "explode"}, token="tok-ada")
+                assert code == 400, (code, bad_cmd)
+            assert any(path.endswith("/Playing") for _, path, _ in commands), commands
+            assert any(path.endswith("/Playing/Pause") for _, path, _ in commands), commands
+
+            code, voted = call("/api/tv/companion/vote",
+                               {"kind": "movie", "tmdb": 27205, "title": "Inception", "vote": True},
+                               token="tok-ada")
+            assert code == 200 and voted["items"][0]["votes"] == 1 and voted["items"][0]["voted"] is True, voted
+            code, voted_b = call("/api/tv/companion/vote",
+                                 {"kind": "movie", "tmdb": 27205, "title": "Inception", "vote": True},
+                                 token="tok-bea")
+            assert code == 200 and voted_b["items"][0]["votes"] == 2, voted_b
+            code, listed_votes = call("/api/tv/companion/votes", token="tok-ada")
+            assert code == 200 and listed_votes["items"][0]["votes"] == 2, listed_votes
+            code, cleared = call("/api/tv/companion/vote",
+                                 {"kind": "movie", "tmdb": 27205, "vote": False}, token="tok-ada")
+            assert code == 200 and cleared["items"][0]["votes"] == 1 and cleared["items"][0]["voted"] is False, cleared
+            code, bad_vote = call("/api/tv/companion/vote",
+                                  {"kind": "movie", "tmdb": 27205, "vote": "yes"}, token="tok-ada")
+            assert code == 400, (code, bad_vote)
+            code, huge = call("/api/tv/companion/vote",
+                              {"kind": "movie", "tmdb": 10**25, "vote": True}, token="tok-ada")
+            assert code == 400, (code, huge)
+
+            req = urllib.request.Request(base + "/api/tv/watchlist/login", method="POST",
+                                         data=b'{"username":"ada","password":"x"}',
+                                         headers={"Content-Type": "application/json",
+                                                  "Origin": base, "Host": base.split("://", 1)[1]})
+            try:
+                urllib.request.urlopen(req)
+                raise AssertionError("same-origin companion login must challenge for the UI password")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401 and e.headers.get("WWW-Authenticate"), dict(e.headers)
+            req = urllib.request.Request(base + "/api/tv/lookup?kind=movie&q=Dune",
+                                         headers={"Referer": base + "/companion",
+                                                  "Host": base.split("://", 1)[1]})
+            try:
+                urllib.request.urlopen(req)
+                raise AssertionError("companion lookup must challenge for the UI password")
+            except urllib.error.HTTPError as e:
+                assert e.code == 401 and e.headers.get("WWW-Authenticate"), dict(e.headers)
+            req = urllib.request.Request(base + "/companion", headers=basic)
+            with urllib.request.urlopen(req) as r:
+                page = r.read().decode()
+            assert "Orama Companion" in page and "Movie Night" in page
+            req = urllib.request.Request(base + "/companion.js", headers=basic)
+            with urllib.request.urlopen(req) as r:
+                script = r.read().decode()
+            assert "/api/tv/companion/play" in script and "/api/tv/companion/vote" in script
+            print("companion tests OK")
+
+            manage.ensure_table(sy.state.db)
+            code, body = call("/api/tv/manage/prefs")
+            assert code == 401, (code, body)
+            code, body = call("/api/tv/manage/library")
+            assert code == 401, (code, body)
+            for tok in ("tok-kid", "tok-nopol", "tok-dis"):
+                code, body = call("/api/tv/manage/prefs", token=tok)
+                assert code == 403, (tok, code, body)
+                code, body = call("/api/tv/manage/library", token=tok)
+                assert code == 403, (tok, code, body)
+                code, body = call("/api/tv/manage/diagnostics", token=tok)
+                assert code == 403, (tok, code, body)
+            code, prefs = call("/api/tv/manage/prefs", token="tok-ada")
+            assert code == 200 and prefs["subtitle_lang"] == "ell" and prefs["quality"] == "auto", prefs
+            code, bad = call("/api/tv/manage/prefs", {"audio_lang": "ell", "subtitle_lang": "ell", "quality": "8k"}, token="tok-ada")
+            assert code == 400, (code, bad)
+            code, saved = call("/api/tv/manage/prefs",
+                               {"audio_lang": "ell", "subtitle_lang": "eng", "quality": "1080p"}, token="tok-ada")
+            assert code == 200 and saved["audio_lang"] == "ell" and saved["quality"] == "1080p", saved
+            code, again = call("/api/tv/manage/prefs", token="tok-ada")
+            assert code == 200 and again["subtitle_lang"] == "eng", again
+            code, other = call("/api/tv/manage/prefs", token="tok-bea")
+            assert code == 200 and other["subtitle_lang"] == "ell", other
+
+            movies = [
+                {"Id": "m1", "Name": "Dune", "ProductionYear": 2021, "ProviderIds": {"Tmdb": "438631"},
+                 "MediaStreams": [{"Type": "Video"}, {"Type": "Subtitle", "Language": "eng"}]},
+                {"Id": "m2", "Name": "Dune", "ProductionYear": 2021, "ProviderIds": {"Tmdb": "438631"},
+                 "MediaStreams": [{"Type": "Video"}, {"Type": "Subtitle", "Language": "ell"}]},
+                {"Id": "m3", "Name": "Arrival", "ProductionYear": 2016, "ProviderIds": {"Tmdb": "329865"},
+                 "MediaStreams": [{"Type": "Video"}, {"Type": "Audio", "Language": "eng"}]},
+            ]
+            shows = [
+                {"Id": "s1", "Name": "Empty Show", "ProductionYear": 2020, "ProviderIds": {"Tvdb": "1"},
+                 "ChildCount": 0, "RecursiveItemCount": 0},
+            ]
+
+            def fake_items(token, user_id, params, version, fields=None):
+                include = params.get("IncludeItemTypes")
+                ids = params.get("Ids")
+                if ids:
+                    hit = next((row for row in movies if row["Id"] == ids), None)
+                    return ([hit] if hit else []), 1 if hit else 0
+                if include == "Movie":
+                    return movies, len(movies)
+                if include == "Series":
+                    return shows, len(shows)
+                return [], 0
+
+            with patch.object(watchlist, "_jellyfin_items", side_effect=fake_items):
+                code, lib = call("/api/tv/manage/library", token="tok-ada")
+            assert code == 200 and lib["ok"] is True, lib
+            assert lib["movies"] == 3 and lib["shows"] == 1, lib
+            assert lib["duplicates"] and lib["duplicates"][0]["count"] == 2, lib
+            assert any(item["title"] == "Dune" and item["greek"] == "none" for item in lib["missing_greek"]), lib
+            assert lib["empty_shows"] and lib["empty_shows"][0]["title"] == "Empty Show", lib
+            assert any(item["title"] == "Inception" for item in lib["missing_watchlist"]), lib
+            assert lib.get("truncated") is False, lib
+
+            orig_jf = watchlist.jellyfin_call
+
+            def fake_sessions(method, path, **kwargs):
+                if method == "GET" and path == "/Sessions":
+                    return [{"Id": "sess-ada", "UserId": "user-ada", "DeviceName": "Living Room",
+                             "Client": "Orama", "SupportsRemoteControl": True}]
+                return orig_jf(method, path, **kwargs)
+
+            with patch.object(watchlist, "jellyfin_call", side_effect=fake_sessions):
+                code, diag = call("/api/tv/manage/diagnostics", token="tok-ada")
+            assert code == 200 and diag["ok"] is True, diag
+            assert diag["sessions"] and diag["sessions"][0]["device"] == "Living Room", diag
+            assert diag["prefs"]["quality"] == "1080p", diag
+
+            ui = ui_source()
+            assert 'id="page-manage"' in ui and 'id="mgLibBtn"' in ui
+            print("manage tests OK")
+
+            lists.ensure_table(sy.state.db)
+            code, body = call("/api/tv/watchlist/lists")
+            assert code == 401, (code, body)
+            for tok in ("tok-kid", "tok-nopol", "tok-dis"):
+                code, body = call("/api/tv/watchlist/lists", token=tok)
+                assert code == 403, (tok, code, body)
+            code, created = call("/api/tv/watchlist/lists", {"name": "Weekend Watching"}, token="tok-ada")
+            assert code == 200 and created["list"]["name"] == "Weekend Watching", created
+            list_id = created["list"]["id"]
+            code, dup = call("/api/tv/watchlist/lists", {"name": "Weekend Watching"}, token="tok-ada")
+            assert code == 409, (code, dup)
+            code, added = call("/api/tv/watchlist/lists/add",
+                               {"id": list_id, "kind": "movie", "tmdb": 27205, "title": "Inception", "year": 2010},
+                               token="tok-ada")
+            assert code == 200 and added["items"][0]["title"] == "Inception", added
+            code, listed = call("/api/tv/watchlist/lists", token="tok-ada")
+            assert code == 200 and listed["lists"][0]["count"] == 1, listed
+            code, items = call("/api/tv/watchlist/lists/items?id=" + str(list_id), token="tok-ada")
+            assert code == 200 and items["items"][0]["tmdb"] == 27205, items
+            code, other = call("/api/tv/watchlist/lists/items?id=" + str(list_id), token="tok-bea")
+            assert code == 404, (code, other)
+            code, other = call("/api/tv/watchlist/lists/add",
+                               {"id": list_id, "kind": "movie", "tmdb": 27205, "title": "Inception"},
+                               token="tok-bea")
+            assert code == 404, (code, other)
+            code, other = call("/api/tv/watchlist/lists/remove",
+                               {"id": list_id, "kind": "movie", "tmdb": 27205}, token="tok-bea")
+            assert code == 404, (code, other)
+            code, other = call("/api/tv/watchlist/lists/delete", {"id": list_id}, token="tok-bea")
+            assert code == 404, (code, other)
+            code, saved = call("/api/tv/watchlist", token="tok-ada")
+            assert any(item.get("tmdb") == 27205 for item in saved.get("items") or []), saved
+            code, removed = call("/api/tv/watchlist/lists/remove",
+                                 {"id": list_id, "kind": "movie", "tmdb": 27205}, token="tok-ada")
+            assert code == 200 and removed["items"] == [], removed
+            code, deleted = call("/api/tv/watchlist/lists/delete", {"id": list_id}, token="tok-ada")
+            assert code == 200 and deleted["deleted"] is True, deleted
+            ui = ui_source()
+            assert 'id="wlListsCard"' in ui and 'id="wlListForm"' in ui
+            print("lists tests OK")
+
+            avail.ensure_table(sy.state.db)
+            assert avail.classify({"kind": "movie", "status": "have"})[0] == "in_library"
+            assert avail.classify({"kind": "movie", "status": "none", "available": False,
+                                   "digital": "2099-01-01", "arr_status": "announced"})[0] == "waiting"
+            assert avail.classify({"kind": "movie", "status": "none", "available": True})[0] == "available"
+            assert avail.classify({"kind": "show", "status": "none", "arr_status": "upcoming"})[0] == "waiting"
+            assert avail.classify({"kind": "show", "status": "none", "first_aired": "2099-01-01"})[0] == "waiting"
+            code, body = call("/api/tv/watchlist/availability")
+            assert code == 401, (code, body)
+            for tok in ("tok-kid", "tok-nopol", "tok-dis"):
+                code, body = call("/api/tv/watchlist/availability", token=tok)
+                assert code == 403, (tok, code, body)
+            watchlist.save_item(sy.state, "srv-home:user-ada",
+                                {"kind": "movie", "ext_id": 11, "title": "Soon", "year": 2027})
+            notes = []
+            sy.notify = lambda *a, **k: notes.append((a, k))
+            sy.settings.update({"dry_run": False})
+            sy.cfg = app.Config(sy.settings.all())
+            def fake_lookup(kind, ext_id):
+                if ext_id == 11:
+                    return {"kind": "movie", "title": "Soon", "year": 2027, "status": "none",
+                            "available": False, "digital": "2099-06-01", "arr_status": "announced"}
+                return {"kind": "movie", "title": "Now", "year": 2020, "status": "none",
+                        "available": True, "arr_status": "released"}
+            first = avail.check_rows(sy, [("srv-home:user-ada", "movie", 11, "Soon", 2027)],
+                                     lookup_fn=fake_lookup, notify=True, auto_request=False)
+            assert first["checked"] == 1 and first["became_available"] == [], first
+            listed = avail.list_profile(sy.state, "srv-home:user-ada")
+            assert listed["items"][0]["status"] == "waiting", listed
+            second = avail.check_rows(sy, [("srv-home:user-ada", "movie", 11, "Soon", 2027)],
+                                      lookup_fn=lambda kind, ext_id: {
+                                          "kind": "movie", "title": "Soon", "year": 2027, "status": "none",
+                                          "available": True, "arr_status": "released"},
+                                      notify=True, auto_request=False)
+            assert second["became_available"] and second["became_available"][0]["title"] == "Soon", second
+            assert notes and notes[0][0][0] == "available", notes
+            notes.clear()
+            third = avail.check_rows(sy, [("srv-home:user-ada", "movie", 11, "Soon", 2027)],
+                                     lookup_fn=lambda kind, ext_id: {
+                                         "kind": "movie", "title": "Soon", "year": 2027, "status": "none",
+                                         "available": True, "arr_status": "released"},
+                                     notify=True, auto_request=False)
+            assert third["became_available"] == [] and notes == [], (third, notes)
+            code, forced = call("/api/tv/watchlist/availability/check", {}, token="tok-ada")
+            assert code == 200 and forced["ok"] is True, forced
+            watchlist.save_item(sy.state, "srv-home:user-ada",
+                                {"kind": "movie", "ext_id": 21, "title": "Later", "year": 2028})
+            avail.check_rows(sy, [("srv-home:user-ada", "movie", 21, "Later", 2028)],
+                             lookup_fn=lambda kind, ext_id: {
+                                 "kind": "movie", "title": "Later", "year": 2028, "status": "none",
+                                 "available": False, "digital": "2099-01-01", "arr_status": "announced"},
+                             notify=False, auto_request=False, finalize=False)
+            sy.cfg = app.Config({**sy.settings.all(), "dry_run": True, "watchlist_auto_request": True})
+            asked = []
+            orig_tv_request = sy.tv_request
+            orig_lookup = sy.tv_lookup
+            sy.tv_request = lambda *a, **k: asked.append(a) or {"ok": True, "status": "dry-run"}
+            sy.tv_lookup = lambda kind, ext_id=0, **k: {"items": [{
+                "kind": kind, "title": "Later", "year": 2028, "status": "none",
+                "available": True, "arr_status": "released"}]}
+            try:
+                ran = avail.run_checks(sy, now=avail._now() + avail.STALE + 1)
+                assert ran["checked"] >= 1, ran
+                stored = sy.state.db.execute(
+                    "SELECT notified, auto_done FROM watchlist_avail WHERE profile=? AND ext_id=?",
+                    ("srv-home:user-ada", 21),
+                ).fetchone()
+                assert stored and stored[0] == 0 and stored[1] == 0, stored
+            finally:
+                sy.tv_request = orig_tv_request
+                sy.tv_lookup = orig_lookup
+            sy.settings.update({"dry_run": True, "watchlist_auto_request": False})
+            sy.cfg = app.Config(sy.settings.all())
+            code, avail_http = call("/api/tv/watchlist/availability", token="tok-ada")
+            assert code == 200 and avail_http["ok"] is True, avail_http
+            ui = ui_source()
+            assert 'id="wlAvailBtn"' in ui and 'name="watchlist_auto_request"' in ui
+            print("availability tests OK")
+
+            approvals.ensure_table(sy.state.db)
+            code, body = call("/api/tv/watchlist/requests")
+            assert code == 401, (code, body)
+            sy.settings.update({"request_approval": True, "request_limit_day": 2, "dry_run": True})
+            sy.cfg = app.Config(sy.settings.all())
+            orig_tv_request = sy.tv_request
+            sy.tv_request = lambda *a, **k: {"ok": True, "status": "dry-run", "service": "Radarr"}
+            try:
+                code, pending = call("/api/tv/watchlist/request",
+                                     {"kind": "movie", "tmdb": 11, "title": "Soon"}, token="tok-ada")
+                assert code == 200 and pending["status"] == "pending", pending
+                code, listed = call("/api/requests/pending")
+                assert code == 200 and listed["items"] and listed["items"][0]["title"] == "Soon", listed
+                req_id = listed["items"][0]["id"]
+                code, denied = call("/api/requests/decide", {"id": req_id, "action": "deny"})
+                assert code == 200 and denied["status"] == "denied", denied
+                code, pending2 = call("/api/tv/watchlist/request",
+                                      {"kind": "movie", "tmdb": 12, "title": "Next"}, token="tok-ada")
+                assert code == 200 and pending2["status"] == "pending", pending2
+                code, approved = call("/api/requests/decide", {"id": pending2["id"], "action": "approve"})
+                assert code == 200 and approved["status"] == "approved", approved
+                code, pending3 = call("/api/tv/watchlist/request",
+                                      {"kind": "movie", "tmdb": 13, "title": "Third"}, token="tok-ada")
+                assert code == 200 and pending3["status"] == "pending", pending3
+                code, limited = call("/api/tv/watchlist/request",
+                                     {"kind": "movie", "tmdb": 14, "title": "Limit"}, token="tok-ada")
+                assert code == 429, (code, limited)
+                code, bad_id = call("/api/requests/decide", {"id": True, "action": "deny"})
+                assert code == 400, (code, bad_id)
+                sy.cfg = None
+                sy.settings.update({"request_approval": False, "request_limit_day": 0})
+                code, live = call("/api/tv/watchlist/request",
+                                  {"kind": "movie", "tmdb": 15, "title": "Live"}, token="tok-ada")
+                assert code == 200 and live.get("status") == "dry-run", live
+                code, huge = call("/api/tv/request",
+                                  {"kind": "movie", "tmdb": True, "title": "Bad"}, token="tok-ada")
+                assert code == 400, (code, huge)
+                code, year = call("/api/tv/request",
+                                  {"kind": "movie", "tmdb": 16, "title": "Year", "year": {"bad": 1}}, token="tok-ada")
+                assert code == 400, (code, year)
+            finally:
+                sy.tv_request = orig_tv_request
+            sy.settings.update({"request_approval": False, "request_limit_day": 0})
+            sy.cfg = app.Config(sy.settings.all())
+            assert sy.settings.all()["request_limit_day"] == 0
+            ui = ui_source()
+            assert 'id="pendingBox"' in ui and 'name="request_approval"' in ui
+            print("request approval tests OK")
         finally:
             requests.Session.request = prev_req
             srv.shutdown()

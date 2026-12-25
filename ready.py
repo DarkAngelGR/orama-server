@@ -566,8 +566,9 @@ def _history_since(syncer, arr, key):
     found = []
     highest = cursor or 0
     for page in range(1, 4):
-        payload = arr.get("/history", page=page, pageSize=50, sortKey="id",
-                          sortDirection="descending", eventType="downloadFolderImported")
+        # Radarr/Sonarr v3 reject the string name and want the enum value.
+        payload = arr.get("/history", page=page, pageSize=50, sortKey="date",
+                          sortDirection="descending", eventType=3)
         recs = payload.get("records") if isinstance(payload, dict) else payload
         recs = [r for r in (recs or []) if isinstance(r, dict)]
         if not recs:

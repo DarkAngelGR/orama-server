@@ -157,7 +157,7 @@ def jellyfin_call(method, path, *, token=None, body=None, version="3.0.0-alpha.2
         parsed = json.loads(raw.decode())
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         raise WatchlistError(502, "Jellyfin returned invalid data") from None
-    return parsed if isinstance(parsed, dict) else {}
+    return parsed if isinstance(parsed, (dict, list)) else {}
 
 
 def _policy(user):
@@ -231,6 +231,8 @@ def login(username, password, version="3.0.0-alpha.2"):
         body={"Username": username, "Pw": password, "Password": password},
         version=version,
     )
+    if not isinstance(result, dict):
+        raise WatchlistError(502, "Jellyfin returned invalid data")
     token = str(result.get("AccessToken") or "").strip()
     if not re.fullmatch(r"[a-zA-Z0-9._~-]{1,256}", token):
         raise WatchlistError(401, "Jellyfin sign-in failed")

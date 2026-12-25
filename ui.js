@@ -22,12 +22,17 @@ let updateTimer = null;
 
 function showPage(name) {
   document.querySelectorAll(".page").forEach(p => p.classList.toggle("hidden", p.id !== "page-" + name));
-  document.querySelectorAll(".rail a").forEach(a => a.classList.toggle("on", a.dataset.page === name));
+  document.querySelectorAll(".rail a, .rail-sheet-nav a").forEach(a => a.classList.toggle("on", a.dataset.page === name));
+  const more = $("#railMore");
+  if (more) more.classList.toggle("on", !!document.querySelector('.rail-extra[data-page="' + name + '"]'));
+  closeRailMore();
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   if (name === "updates") loadUpdates();
   if (name === "watchlist") loadWatchlist();
   if (name === "discovery") loadDiscovery();
   if (name === "household") loadHousehold();
+  if (name === "manage") loadManage();
+  if (name === "requests") loadPendingRequests();
   if (name === "settings") {
     const box = $("#updater-settings");
     if (box) box.scrollIntoView({block: "nearest"});
@@ -42,6 +47,52 @@ document.querySelectorAll("[data-page]").forEach(a => a.addEventListener("click"
   showPage(a.dataset.page);
 }));
 window.addEventListener("hashchange", () => showPage(pageFromHash()));
+
+function closeRailMore() {
+  const sheet = $("#railSheet");
+  const more = $("#railMore");
+  if (sheet) {
+    sheet.classList.add("hidden");
+    sheet.hidden = true;
+  }
+  if (more) more.setAttribute("aria-expanded", "false");
+}
+function openRailMore() {
+  const sheet = $("#railSheet");
+  const more = $("#railMore");
+  if (!sheet) return;
+  sheet.classList.remove("hidden");
+  sheet.hidden = false;
+  if (more) more.setAttribute("aria-expanded", "true");
+}
+const railOrder = [...(document.querySelector(".rail") ? document.querySelector(".rail").children : [])];
+function placeRail() {
+  const rail = document.querySelector(".rail");
+  const sheetNav = $("#railSheetNav");
+  const more = $("#railMore");
+  if (!rail || !sheetNav || !more) return;
+  const mobile = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 759px)").matches;
+  if (mobile) {
+    document.querySelectorAll(".rail-extra").forEach(link => sheetNav.appendChild(link));
+  } else {
+    railOrder.forEach(node => rail.appendChild(node));
+    closeRailMore();
+  }
+}
+placeRail();
+window.addEventListener("resize", placeRail);
+if ($("#railMore")) $("#railMore").onclick = () => {
+  const sheet = $("#railSheet");
+  if (sheet && !sheet.hidden) closeRailMore();
+  else openRailMore();
+};
+if ($("#railMoreClose")) $("#railMoreClose").onclick = closeRailMore;
+if ($("#railSheet")) $("#railSheet").addEventListener("click", e => {
+  if (e.target.id === "railSheet") closeRailMore();
+});
+if ($("#railSheetNav")) $("#railSheetNav").addEventListener("click", e => {
+  if (e.target.closest("a")) closeRailMore();
+});
 
 function renderStatus(st) {
   lastStatus = st;
@@ -141,8 +192,26 @@ function renderStatus(st) {
   renderRequests();
 }
 
+async function loadPendingRequests() {
+  const box = $("#pendingBox");
+  if (!box) return;
+  const data = await api("/api/requests/pending");
+  if (!data || data.error) {
+    box.innerHTML = `<span class="muted small">${esc((data && data.error) || "Could not load pending requests.")}</span>`;
+    return;
+  }
+  const rows = data.items || [];
+  box.innerHTML = rows.length ? rows.map(item =>
+    `<div class="rowitem"><div><strong>${esc(item.title || "Untitled")}</strong>
+      <div class="small muted">${esc(item.name || "Profile")} · ${esc(item.kind)}</div></div>
+      <div class="wl-actions"><button class="primary" type="button" data-approve="${item.id}">Approve</button>
+      <button class="ghost" type="button" data-deny="${item.id}">Deny</button></div></div>`
+  ).join("") : `<span class="muted small">No requests waiting.</span>`;
+}
+
 function renderRequests() {
   const st = lastStatus; if (!st) return;
+  loadPendingRequests();
   const who = $("#userFilter").value;
   const rows = (st.recent||[]).filter(x => !who || (x.users||"").split(",").includes(who));
   $("#reqBox").innerHTML = rows.length
@@ -436,7 +505,7 @@ async function wlApi(path, opts={}) {
   const fetchOpts = Object.assign({}, opts);
   delete fetchOpts.keepForbidden;
   const headers = {"Content-Type": "application/json"};
-  if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/household") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar"))) headers["X-Emby-Token"] = wlToken;
+  if (wlToken && (path.startsWith("/api/tv/watchlist") || path.startsWith("/api/tv/household") || path.startsWith("/api/tv/upcoming") || path.startsWith("/api/tv/calendar") || path.startsWith("/api/tv/manage"))) headers["X-Emby-Token"] = wlToken;
   try {
     const r = await fetch(path, {...fetchOpts, headers});
     const data = await r.json().catch(() => ({error: "Unexpected server response (" + r.status + ")"}));
@@ -496,6 +565,14 @@ function wlClearAuth() {
   if (importCard) importCard.classList.add("hidden");
   renderWatchlistAuth();
   renderWatchlistItems([]);
+  wlOpenList = 0;
+  if ($("#wlListsBox")) $("#wlListsBox").innerHTML = `<span class="muted small">No custom lists yet.</span>`;
+  if ($("#wlListItems")) $("#wlListItems").innerHTML = "";
+  if ($("#wlListsMsg")) $("#wlListsMsg").textContent = "";
+  if ($("#wlAvailMsg")) $("#wlAvailMsg").textContent = "";
+  if ($("#mgDiagList")) $("#mgDiagList").innerHTML = "";
+  if ($("#mgLibList")) $("#mgLibList").innerHTML = "";
+  if ($("#mgLibMsg")) $("#mgLibMsg").textContent = "";
   if (typeof clearDiscoveryState === "function") clearDiscoveryState();
   else if (typeof renderDiscoveryGate === "function") renderDiscoveryGate();
   if (typeof clearHouseholdState === "function") clearHouseholdState();
@@ -528,6 +605,7 @@ function renderWatchlistAuth() {
   $("#wlSignedIn").classList.toggle("hidden", !signedIn);
   $("#wlFindCard").classList.toggle("hidden", !signedIn);
   $("#wlListCard").classList.toggle("hidden", !signedIn);
+  if ($("#wlListsCard")) $("#wlListsCard").classList.toggle("hidden", !signedIn);
   if (!signedIn) $("#wlImportCard").classList.add("hidden");
   if (signedIn) {
     $("#wlWho").textContent = wlProfile.name || "Signed in";
@@ -826,10 +904,12 @@ function renderWatchlistItems(items) {
           : "";
         return `<div class="wl-item" data-wl-item="${esc(key)}">
           <div class="rowitem wl-row"><div><strong>${esc(title)}</strong>
-          <div class="small muted">${x.year ? esc(x.year) : ""}</div></div>
+          <div class="small muted">${x.year ? esc(x.year) : ""}</div>
+          <div class="small muted wl-avail"></div></div>
           <div class="hide-sm muted">${x.kind === "show" ? "Show" : "Movie"}</div>
           <div class="hide-sm muted">${esc(id)}</div>
           <div class="wl-actions">${req}<button class="link" type="button" data-wl-subs="${esc(key)}" aria-expanded="false" aria-controls="wl-greek-${esc(x.kind)}-${esc(id)}">Greek</button>
+            <button class="link" type="button" data-add-list="${esc(key)}" data-title="${esc(title)}">Add to list</button>
             <button class="link" type="button" data-wl-del="${esc(key)}">Remove</button>
             <div class="small muted" role="status"></div></div></div>
           <div class="wl-greek hidden" id="wl-greek-${esc(x.kind)}-${esc(id)}" data-wl-greek-panel="${esc(key)}" role="region" aria-live="polite" aria-label="Greek subtitles for ${esc(title)}"></div>
@@ -870,8 +950,131 @@ async function loadWatchlist() {
   renderWatchlistAuth();
   renderWatchlistItems(data.items);
   wlShowImport();
+  if (typeof loadAvailability === "function") loadAvailability();
+  if (typeof loadCustomLists === "function") loadCustomLists();
   if (typeof loadHousehold === "function") loadHousehold();
 }
+
+function availLabel(status) {
+  return {
+    in_library: "In library",
+    requested: "Requested",
+    waiting: "Waiting for release",
+    available: "Available to request",
+    unknown: "Availability unknown",
+  }[status] || "";
+}
+
+async function loadAvailability(force) {
+  if (!wlToken) return;
+  const path = force ? "/api/tv/watchlist/availability/check" : "/api/tv/watchlist/availability";
+  const data = await wlApi(path, force ? {method: "POST", body: "{}"} : undefined);
+  if (!data || data.error) {
+    if ($("#wlAvailMsg")) $("#wlAvailMsg").textContent = (data && data.error) || "";
+    return;
+  }
+  const byKey = {};
+  (data.items || []).forEach(item => {
+    byKey[item.kind + ":" + (item.kind === "show" ? item.tvdb : item.tmdb)] = item;
+  });
+  document.querySelectorAll("[data-wl-item]").forEach(row => {
+    const item = byKey[row.dataset.wlItem];
+    const note = row.querySelector(".wl-avail");
+    if (!note) return;
+    note.textContent = item ? (availLabel(item.status) + (item.detail && item.status === "waiting" ? " · " + item.detail : "")) : "";
+  });
+  const waiting = (data.items || []).filter(item => item.status === "waiting").length;
+  const ready = (data.items || []).filter(item => item.status === "available").length;
+  if ($("#wlAvailMsg")) {
+    $("#wlAvailMsg").textContent = ready || waiting
+      ? ready + " available to request, " + waiting + " waiting for release"
+      : "Availability checked.";
+  }
+}
+
+const wlAvailBtn = $("#wlAvailBtn");
+if (wlAvailBtn) wlAvailBtn.onclick = () => loadAvailability(true);
+
+let wlOpenList = 0;
+async function loadCustomLists() {
+  const box = $("#wlListsBox");
+  if (!box || !wlToken) return;
+  const data = await wlApi("/api/tv/watchlist/lists");
+  if (!data) return;
+  if (data.error) {
+    $("#wlListsMsg").textContent = data.error;
+    return;
+  }
+  const rows = data.lists || [];
+  box.innerHTML = rows.length ? rows.map(item =>
+    `<div class="rowitem"><div><strong>${esc(item.name)}</strong><div class="small muted">${item.count} title${item.count === 1 ? "" : "s"}</div></div>
+     <div class="wl-actions"><button class="ghost" type="button" data-open-list="${item.id}">Open</button>
+     <button class="ghost" type="button" data-del-list="${item.id}">Delete</button></div></div>`
+  ).join("") : `<span class="muted small">No custom lists yet.</span>`;
+  if (wlOpenList) openCustomList(wlOpenList);
+}
+
+async function openCustomList(listId) {
+  wlOpenList = Number(listId) || 0;
+  const data = await wlApi("/api/tv/watchlist/lists/items?id=" + wlOpenList);
+  if (!data || data.error) {
+    $("#wlListsMsg").textContent = (data && data.error) || "Could not open that list.";
+    return;
+  }
+  const items = data.items || [];
+  $("#wlListItems").innerHTML = `<h3>${esc((data.list && data.list.name) || "List")}</h3>` + (items.length
+    ? items.map(item => `<div class="rowitem"><div><strong>${esc(item.title)}</strong><div class="small muted">${esc(item.kind)}</div></div>
+        <button class="ghost" type="button" data-unlist="${esc(item.kind)}:${item.kind === "show" ? item.tvdb : item.tmdb}">Remove</button></div>`).join("")
+    : `<span class="muted small">Nothing on this list yet. Save a title, then add it here from Saved titles.</span>`);
+}
+
+const wlListForm = $("#wlListForm");
+if (wlListForm) wlListForm.onsubmit = async e => {
+  e.preventDefault();
+  const name = $("#wlListName").value.trim();
+  const res = await wlApi("/api/tv/watchlist/lists", {method: "POST", body: JSON.stringify({name})});
+  $("#wlListsMsg").textContent = res && !res.error ? "List created." : ((res && res.error) || "Could not create that list.");
+  if (res && !res.error) {
+    $("#wlListName").value = "";
+    loadCustomLists();
+  }
+};
+
+document.addEventListener("click", async e => {
+  const open = e.target.closest("[data-open-list]");
+  const del = e.target.closest("[data-del-list]");
+  const add = e.target.closest("[data-add-list]");
+  const unlist = e.target.closest("[data-unlist]");
+  if (open) openCustomList(open.dataset.openList);
+  if (del) {
+    const res = await wlApi("/api/tv/watchlist/lists/delete", {method: "POST", body: JSON.stringify({id: Number(del.dataset.delList)})});
+    if (wlOpenList === Number(del.dataset.delList)) {
+      wlOpenList = 0;
+      $("#wlListItems").innerHTML = "";
+    }
+    $("#wlListsMsg").textContent = res && !res.error ? "List deleted." : ((res && res.error) || "Could not delete that list.");
+    loadCustomLists();
+  }
+  if (add && !wlOpenList) {
+    $("#wlListsMsg").textContent = "Open a custom list first, then add the title.";
+  }
+  if (add && wlOpenList) {
+    const [kind, id] = add.dataset.addList.split(":");
+    const body = {id: wlOpenList, kind, title: add.dataset.title || ""};
+    if (kind === "show") body.tvdb = Number(id); else body.tmdb = Number(id);
+    const res = await wlApi("/api/tv/watchlist/lists/add", {method: "POST", body: JSON.stringify(body)});
+    $("#wlListsMsg").textContent = res && !res.error ? "Added to the list." : ((res && res.error) || "Could not add that title.");
+    loadCustomLists();
+  }
+  if (unlist && wlOpenList) {
+    const [kind, id] = unlist.dataset.unlist.split(":");
+    const body = {id: wlOpenList, kind};
+    if (kind === "show") body.tvdb = Number(id); else body.tmdb = Number(id);
+    await wlApi("/api/tv/watchlist/lists/remove", {method: "POST", body: JSON.stringify(body)});
+    openCustomList(wlOpenList);
+    loadCustomLists();
+  }
+});
 async function wlSave(kind, extId, title, year) {
   const body = {kind, title: title || "", year};
   if (kind === "movie") body.tmdb = Number(extId); else body.tvdb = Number(extId);
@@ -919,6 +1122,7 @@ $("#wlLogin").onsubmit = async e => {
   wlProfile = res.profile || null;
   msg.textContent = "";
   loadWatchlist();
+  if (pageFromHash() === "manage") loadManage();
 };
 $("#wlLogout").onclick = wlClearAuth;
 async function wlRunImport(offset) {
@@ -1581,6 +1785,106 @@ const hhNightPlayable = $("#hhNightPlayable");
 if (hhNightPlayable) hhNightPlayable.onchange = () => {
   if (hhNightItems.length || hhNightMatches.length) runMovieNight();
 };
+
+async function loadManage() {
+  const signedIn = !!(wlToken && wlProfile);
+  $("#mgGate").classList.toggle("hidden", signedIn);
+  $("#mgApp").classList.toggle("hidden", !signedIn);
+  if (!signedIn) return;
+  const prefs = await wlApi("/api/tv/manage/prefs");
+  if (!prefs) return;
+  if (prefs.error) {
+    $("#mgPrefsMsg").textContent = prefs.error;
+    return;
+  }
+  $("#mgAudio").value = prefs.audio_lang || "auto";
+  $("#mgSubs").value = prefs.subtitle_lang || "ell";
+  $("#mgQuality").value = prefs.quality || "auto";
+}
+
+const mgPrefsForm = $("#mgPrefsForm");
+if (mgPrefsForm) mgPrefsForm.onsubmit = async e => {
+  e.preventDefault();
+  $("#mgPrefsMsg").textContent = "Saving…";
+  const saved = await wlApi("/api/tv/manage/prefs", {method: "POST", body: JSON.stringify({
+    audio_lang: $("#mgAudio").value,
+    subtitle_lang: $("#mgSubs").value,
+    quality: $("#mgQuality").value,
+  })});
+  $("#mgPrefsMsg").textContent = saved && !saved.error ? "Preferences saved for this profile."
+    : ((saved && saved.error) || "Could not save preferences.");
+};
+
+const mgDiagBtn = $("#mgDiagBtn");
+if (mgDiagBtn) mgDiagBtn.onclick = async () => {
+  $("#mgDiagMsg").textContent = "Refreshing…";
+  try {
+    const data = await wlApi("/api/tv/manage/diagnostics");
+    if (!data) return;
+    if (data.error) {
+      $("#mgDiagMsg").textContent = data.error;
+      return;
+    }
+    const sessions = data.sessions || [];
+    const errors = data.errors || [];
+    const rows = [];
+    rows.push(`<div class="rowitem"><div><strong>${sessions.length} session${sessions.length === 1 ? "" : "s"}</strong><div class="small muted">${data.playing || 0} playing now</div></div></div>`);
+    sessions.forEach(session => {
+      rows.push(`<div class="rowitem"><div><strong>${esc(session.device)}</strong><div class="small muted">${esc(session.client || "")}${session.now_playing ? " · " + esc(session.now_playing) : " · Idle"}</div></div></div>`);
+    });
+    errors.slice(0, 8).forEach(entry => {
+      rows.push(`<div class="rowitem"><div><span class="chip ${entry.level === "error" ? "bad" : "warn"}">${esc(entry.level || "error")}</span> <span class="small">${esc(entry.message || "")}</span></div></div>`);
+    });
+    $("#mgDiagList").innerHTML = rows.join("") || `<span class="muted small">No sessions or TV errors yet.</span>`;
+    $("#mgDiagMsg").textContent = "";
+  } catch (err) {
+    $("#mgDiagMsg").textContent = err.message || "Could not load diagnostics.";
+  }
+};
+
+const mgLibBtn = $("#mgLibBtn");
+if (mgLibBtn) mgLibBtn.onclick = async () => {
+  $("#mgLibMsg").textContent = "Scanning…";
+  try {
+    const data = await wlApi("/api/tv/manage/library");
+    if (!data) return;
+    if (data.error) {
+      $("#mgLibMsg").textContent = data.error;
+      return;
+    }
+    const rows = [];
+    rows.push(`<div class="rowitem"><div><strong>${data.movies || 0} movies · ${data.shows || 0} shows</strong><div class="small muted">${data.greek_checked || 0} movies checked for Greek tracks</div></div></div>`);
+    (data.duplicates || []).forEach(item => {
+      rows.push(`<div class="rowitem"><div><strong>${esc(item.title)}</strong><div class="small muted">Duplicate ${esc(item.kind)} · ${item.count} copies</div></div></div>`);
+    });
+    (data.missing_greek || []).forEach(item => {
+      rows.push(`<div class="rowitem"><div><strong>${esc(item.title)}</strong><div class="small muted">Greek ${esc(item.greek)}</div></div></div>`);
+    });
+    (data.empty_shows || []).forEach(item => {
+      rows.push(`<div class="rowitem"><div><strong>${esc(item.title)}</strong><div class="small muted">Show has no episodes in Jellyfin</div></div></div>`);
+    });
+    (data.missing_watchlist || []).forEach(item => {
+      rows.push(`<div class="rowitem"><div><strong>${esc(item.title)}</strong><div class="small muted">On the watchlist, not in the library</div></div></div>`);
+    });
+    $("#mgLibList").innerHTML = rows.join("");
+    $("#mgLibMsg").textContent = data.truncated
+      ? "Scan finished. The library is larger than this scan, so missing watchlist titles were skipped."
+      : "Scan finished. Nothing was changed.";
+  } catch (err) {
+    $("#mgLibMsg").textContent = err.message || "Could not scan the library.";
+  }
+};
+
+document.addEventListener("click", async e => {
+  const approve = e.target.closest("[data-approve]");
+  const deny = e.target.closest("[data-deny]");
+  if (!approve && !deny) return;
+  const id = Number((approve || deny).dataset[approve ? "approve" : "deny"]);
+  const res = await api("/api/requests/decide", {method: "POST", body: JSON.stringify({id, action: approve ? "approve" : "deny"})});
+  if (res && res.error) alert(res.error);
+  loadPendingRequests();
+  refresh();
+});
 
 loadSettings();
 refresh();

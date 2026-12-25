@@ -50,6 +50,11 @@ import watchlist
 import ready
 import discovery
 import household
+import companion
+import manage
+import lists
+import avail
+import approvals
 
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,7 +63,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.3.0-alpha.1"
+VERSION = "3.8.0-alpha.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -123,6 +128,11 @@ FIELDS = {
     "notify_cleanup": ("NOTIFY_CLEANUP", True, bool),
     "notify_ready": ("NOTIFY_READY", True, bool),
     "notify_discovery": ("NOTIFY_DISCOVERY", True, bool),
+    "notify_available": ("NOTIFY_AVAILABLE", True, bool),
+    "watchlist_auto_request": ("WATCHLIST_AUTO_REQUEST", False, bool),
+    "request_approval": ("REQUEST_APPROVAL", False, bool),
+    "request_limit_day": ("REQUEST_LIMIT_DAY", 0, int),
+    "request_limit_week": ("REQUEST_LIMIT_WEEK", 0, int),
     "subtitle_retries": ("SUBTITLE_RETRIES", True, bool),
     "subtitle_retry_max": ("SUBTITLE_RETRY_MAX", 4, int),
     "subtitle_min_score": ("SUBTITLE_MIN_SCORE", 65, int),
@@ -156,10 +166,14 @@ _INT_HI = {
     "cleanup_grace_days": 90,
     "subtitle_retry_max": 10,
     "subtitle_min_score": 100,
+    "request_limit_day": 100,
+    "request_limit_week": 100,
 }
 _INT_LO = {
     "subtitle_retry_max": 1,
     "subtitle_min_score": 0,
+    "request_limit_day": 0,
+    "request_limit_week": 0,
 }
 _FLOAT_LO = {"check_hours": 0.25}
 _FLOAT_HI = {"check_hours": 168}
@@ -278,6 +292,11 @@ class Config:
         self.notify_cleanup = s["notify_cleanup"]
         self.notify_ready = s["notify_ready"]
         self.notify_discovery = s["notify_discovery"]
+        self.notify_available = s["notify_available"]
+        self.watchlist_auto_request = s["watchlist_auto_request"]
+        self.request_approval = s["request_approval"]
+        self.request_limit_day = approvals.clamp_limit(s["request_limit_day"])
+        self.request_limit_week = approvals.clamp_limit(s["request_limit_week"])
         self.subtitle_retries = s["subtitle_retries"]
         self.subtitle_retry_max = s["subtitle_retry_max"]
         self.subtitle_min_score = s["subtitle_min_score"]
@@ -349,6 +368,11 @@ class State:
                 ready.ensure_table(self.db)
                 discovery.ensure_table(self.db)
                 household.ensure_table(self.db)
+                companion.ensure_table(self.db)
+                manage.ensure_table(self.db)
+                lists.ensure_table(self.db)
+                avail.ensure_table(self.db)
+                approvals.ensure_table(self.db)
 
     def get(self, k, default=None):
         with self.lock:
@@ -2853,6 +2877,12 @@ class Syncer:
             "tmdb": x.get("tmdbId") or 0, "tvdb": x.get("tvdbId") or 0, "imdb": x.get("imdbId") or "",
             "poster": self._poster(x), "fanart": self._image(x, "fanart"),
             "status": status, "missing_files": missing,
+            "available": bool(x.get("isAvailable")) if kind == "movie" else None,
+            "arr_status": x.get("status") or "",
+            "digital": x.get("digitalRelease") or "",
+            "physical": x.get("physicalRelease") or "",
+            "cinema": x.get("inCinemas") or "",
+            "first_aired": x.get("firstAired") or "",
         }
 
     def tv_lookup(self, kind, q="", ext_id=0, *, fresh=False):
@@ -3581,7 +3611,8 @@ class Syncer:
             cfg = Config(self.settings.all())
             enabled = {"added": cfg.notify_added, "downloaded": cfg.notify_downloaded,
                        "failed": cfg.notify_failed, "cleanup": cfg.notify_cleanup,
-                       "ready": cfg.notify_ready, "discovery": cfg.notify_discovery}.get(event)
+                       "ready": cfg.notify_ready, "discovery": cfg.notify_discovery,
+                       "available": cfg.notify_available}.get(event)
             if not enabled or not (cfg.ntfy_url or cfg.discord_webhook):
                 return
             # Dry-run remembers its own key, so turning dry run off still sends the real event.
@@ -3698,8 +3729,9 @@ class Syncer:
         highest = cursor or 0
         # shortcut: three pages (150 imports) per cycle, raise the cap if a library imports faster than that
         for page in range(1, 4):
-            payload = arr.get("/history", page=page, pageSize=50, sortKey="id",
-                              sortDirection="descending", eventType="downloadFolderImported")
+            # Radarr/Sonarr v3 reject the string name and want the enum value.
+            payload = arr.get("/history", page=page, pageSize=50, sortKey="date",
+                              sortDirection="descending", eventType=3)
             if isinstance(payload, dict):
                 recs = [r for r in (payload.get("records") or []) if isinstance(r, dict)]
             else:
@@ -3770,7 +3802,7 @@ class Syncer:
 
 def notification_text(event, title, year=None, who="", detail=""):
     labels = {"added": "Added", "downloaded": "Downloaded", "failed": "Failed", "cleanup": "Cleanup",
-              "ready": "Ready", "discovery": "Discovery"}
+              "ready": "Ready", "discovery": "Discovery", "available": "Available"}
     name = str(title or "Untitled").strip()[:180] or "Untitled"
     if isinstance(year, str) and year.isdigit():
         year = int(year)
@@ -4564,8 +4596,18 @@ def make_handler(syncer, ui_password):
                 except Exception:
                     pass
             self.send_response(401)
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host") or ""
+            referer = self.headers.get("Referer") or ""
+            same_origin = bool(origin) and origin_allowed(origin, host) and urlparse(origin).netloc == host
+            if not origin and referer:
+                same_origin = urlparse(referer).netloc == host
+            # Cross-origin TV apps read a bare 401. Same-origin dashboard and
+            # companion pages need the Basic challenge so the browser can retry.
             if self._cross():
-                self._cors()  # let the TV read the 401 and ask for the password
+                self._cors()
+                if same_origin:
+                    self.send_header("WWW-Authenticate", 'Basic realm="Orama Server"')
             else:
                 self.send_header("WWW-Authenticate", 'Basic realm="Orama Server"')
             self.send_header("Content-Length", "0")
@@ -4622,8 +4664,11 @@ def make_handler(syncer, ui_password):
                 return self._send(200 if body.get("status") == "ok" else 503, body)
             if p == "/":
                 return self._send(200, raw=page, ctype="text/html; charset=utf-8")
-            if p in ("/ui.css", "/ui.js"):
-                return self._static(p[1:], "text/css; charset=utf-8" if p.endswith(".css") else "text/javascript; charset=utf-8")
+            if p in ("/companion", "/companion.html"):
+                return self._static("companion.html", "text/html; charset=utf-8")
+            if p in ("/ui.css", "/ui.js", "/companion.css", "/companion.js"):
+                ctype = "text/css; charset=utf-8" if p.endswith(".css") else "text/javascript; charset=utf-8"
+                return self._static(p[1:], ctype)
             if p.startswith("/fonts/"):
                 name = p[len("/fonts/"):]
                 if name in FONT_FILES:
@@ -4744,6 +4789,16 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_subtitles()
             if p == "/api/tv/watchlist/ready":
                 return self._watchlist_ready_list()
+            if p == "/api/tv/watchlist/lists":
+                return self._lists_index()
+            if p == "/api/tv/watchlist/lists/items":
+                return self._lists_items()
+            if p == "/api/tv/watchlist/availability":
+                return self._watchlist_availability()
+            if p == "/api/tv/watchlist/requests":
+                return self._watchlist_requests()
+            if p == "/api/requests/pending":
+                return self._send(200, approvals.list_pending(syncer.state))
             if p == "/api/tv/watchlist/follows":
                 return self._watchlist_follows()
             if p == "/api/tv/watchlist/franchises":
@@ -4754,6 +4809,16 @@ def make_handler(syncer, ui_password):
                 return self._household_list()
             if p == "/api/tv/household/movie-night":
                 return self._household_movie_night()
+            if p == "/api/tv/companion/sessions":
+                return self._companion_sessions()
+            if p == "/api/tv/companion/votes":
+                return self._companion_votes()
+            if p == "/api/tv/manage/prefs":
+                return self._manage_prefs()
+            if p == "/api/tv/manage/diagnostics":
+                return self._manage_diagnostics()
+            if p == "/api/tv/manage/library":
+                return self._manage_library()
             if p == "/api/tv/person/shared":
                 return self._person_shared()
             if p == "/api/tv/person":
@@ -4890,6 +4955,18 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_save(body)
             if p == "/api/tv/watchlist/remove":
                 return self._watchlist_remove(body)
+            if p == "/api/tv/watchlist/lists":
+                return self._lists_create(body)
+            if p == "/api/tv/watchlist/lists/delete":
+                return self._lists_delete(body)
+            if p == "/api/tv/watchlist/lists/add":
+                return self._lists_add(body)
+            if p == "/api/tv/watchlist/lists/remove":
+                return self._lists_remove(body)
+            if p == "/api/tv/watchlist/availability/check":
+                return self._watchlist_availability_check(body)
+            if p == "/api/requests/decide":
+                return self._requests_decide(body)
             if p == "/api/tv/watchlist/request":
                 return self._watchlist_request(body)
             if p == "/api/tv/watchlist/restore":
@@ -4904,6 +4981,14 @@ def make_handler(syncer, ui_password):
                 return self._watchlist_unfollow(body)
             if p == "/api/tv/household/sharing":
                 return self._household_sharing(body)
+            if p == "/api/tv/companion/play":
+                return self._companion_play(body)
+            if p == "/api/tv/companion/command":
+                return self._companion_command(body)
+            if p == "/api/tv/companion/vote":
+                return self._companion_vote(body)
+            if p == "/api/tv/manage/prefs":
+                return self._manage_prefs_save(body)
             if p == "/api/tv/log":
                 level = body.get("level")
                 if level not in ("error", "warn", "perf"):
@@ -4968,7 +5053,18 @@ def make_handler(syncer, ui_password):
                 try:
                     if search_again:
                         return self._send(200, syncer.tv_search_again(kind, ext_id))
+                    if watchlist.token_from_headers(self.headers):
+                        profile = self._watchlist_profile()
+                        item = watchlist.parse_item(body)
+                        who = user or re.sub(r"[^\w .@-]", "", profile.get("name") or "")[:40].strip()
+                        return self._send(200, approvals.submit(syncer, profile, item, who))
                     return self._send(200, syncer.tv_request(kind, ext_id, user))
+                except approvals.RequestError as e:
+                    return self._send(e.status, {"error": e.message})
+                except watchlist.WatchlistError as e:
+                    return self._watchlist_fail(e)
+                except sqlite3.Error:
+                    return self._send(503, {"error": "Could not record this request. Check server storage."})
                 except LookupError as e:
                     return self._send(409, {"error": str(e)})
                 except (requests.RequestException, ArrError, RuntimeError) as e:
@@ -5107,6 +5203,100 @@ def make_handler(syncer, ui_password):
             except household.HouseholdError as e:
                 return self._household_fail(e)
 
+        def _companion_fail(self, err):
+            return self._send(err.status, {"error": err.message})
+
+        def _companion_sessions(self):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, companion.list_sessions(token, profile, VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+
+        def _companion_votes(self):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, companion.list_votes(syncer.state, profile))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+
+        def _companion_play(self, body):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, companion.play_on_session(token, profile, body, VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+
+        def _companion_command(self, body):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, companion.command_session(token, profile, body, VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+
+        def _companion_vote(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, companion.set_vote(syncer.state, profile, body))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+
+        def _manage_fail(self, err):
+            return self._send(err.status, {"error": err.message})
+
+        def _manage_prefs(self):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, manage.get_prefs(syncer.state, profile))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except manage.ManageError as e:
+                return self._manage_fail(e)
+
+        def _manage_prefs_save(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, manage.set_prefs(syncer.state, profile, body))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except manage.ManageError as e:
+                return self._manage_fail(e)
+
+        def _manage_diagnostics(self):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, manage.diagnostics(syncer, token, profile, VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except companion.CompanionError as e:
+                return self._companion_fail(e)
+            except manage.ManageError as e:
+                return self._manage_fail(e)
+
+        def _manage_library(self):
+            try:
+                profile = self._watchlist_profile()
+                token = watchlist.token_from_headers(self.headers)
+                return self._send(200, manage.library_insights(syncer.state, token, profile, VERSION))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except manage.ManageError as e:
+                return self._manage_fail(e)
+
         def _household_sharing(self, body):
             try:
                 profile = self._household_profile()
@@ -5177,6 +5367,101 @@ def make_handler(syncer, ui_password):
             except watchlist.WatchlistError as e:
                 return self._watchlist_fail(e)
 
+        def _lists_fail(self, err):
+            return self._send(err.status, {"error": err.message})
+
+        def _lists_index(self):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, lists.list_lists(syncer.state, profile["id"]))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _lists_items(self):
+            try:
+                profile = self._watchlist_profile()
+                qs = parse_qs(urlparse(self.path).query)
+                return self._send(200, lists.list_items(syncer.state, profile["id"], (qs.get("id") or [""])[0]))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _lists_create(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, lists.create_list(syncer.state, profile["id"], body))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _lists_delete(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, lists.delete_list(syncer.state, profile["id"], body))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _lists_add(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, lists.add_item(
+                    syncer.state, profile["id"], body, watchlist.parse_item, watchlist.save_item))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _lists_remove(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, lists.remove_item(
+                    syncer.state, profile["id"], body, watchlist.parse_item))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except lists.ListsError as e:
+                return self._lists_fail(e)
+
+        def _watchlist_availability(self):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, avail.check_profile(syncer, profile["id"]))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except avail.AvailError as e:
+                return self._send(e.status, {"error": e.message})
+
+        def _watchlist_availability_check(self, body):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, avail.check_profile(syncer, profile["id"], force=True))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+            except avail.AvailError as e:
+                return self._send(e.status, {"error": e.message})
+
+        def _watchlist_requests(self):
+            try:
+                profile = self._watchlist_profile()
+                return self._send(200, approvals.list_profile(syncer.state, profile["id"]))
+            except watchlist.WatchlistError as e:
+                return self._watchlist_fail(e)
+
+        def _requests_decide(self, body):
+            try:
+                return self._send(200, approvals.decide(syncer, body))
+            except approvals.RequestError as e:
+                return self._send(e.status, {"error": e.message})
+            except LookupError as e:
+                return self._send(409, {"error": str(e)})
+            except (requests.RequestException, ArrError, RuntimeError) as e:
+                return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
+
         def _watchlist_save(self, body):
             try:
                 profile = self._watchlist_profile()
@@ -5207,7 +5492,9 @@ def make_handler(syncer, ui_password):
             # Tag the Arr add with the verified Jellyfin name; the list itself stays keyed by id.
             user = re.sub(r"[^\w .@-]", "", profile.get("name") or "")[:40].strip()
             try:
-                return self._send(200, syncer.tv_request(kind, ext_id, user, jellyfin=True))
+                return self._send(200, approvals.submit(syncer, profile, item, user))
+            except approvals.RequestError as e:
+                return self._send(e.status, {"error": e.message})
             except sqlite3.Error:
                 return self._send(503, {"error": "Could not record this request. Check server storage."})
             except LookupError as e:
@@ -5531,6 +5818,10 @@ def main():
             discovery.check_followed_releases(syncer)
         except Exception:
             log.exception("Discovery checks failed")
+        try:
+            avail.run_checks(syncer)
+        except Exception:
+            log.exception("Watchlist availability checks failed")
         try:
             syncer.maintain()
         except Exception:

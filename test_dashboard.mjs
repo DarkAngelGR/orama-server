@@ -297,8 +297,21 @@ assert(js.includes("Forced Greek only") && js.includes("Greek subtitles"), "Gree
 assert(js.includes("Greek status unknown") && js.includes("No Greek subtitles"), "none/unknown labels missing");
 assert(html.includes('name="notify_ready"') && html.includes('name="subtitle_retries"'), "Ready settings missing");
 assert(html.includes('name="notify_discovery"'), "Discovery notification setting missing");
+assert(html.includes('id="wlAvailBtn"') && html.includes('name="watchlist_auto_request"') && js.includes("/api/tv/watchlist/availability"), "Availability UI missing");
+assert(html.includes('id="pendingBox"') && html.includes('name="request_approval"') && js.includes("/api/requests/pending"), "Request approval UI missing");
 assert(html.includes('id="page-discovery"') && html.includes('id="discFollowForm"'), "Discovery page missing");
 assert(html.includes('id="page-household"') && html.includes('data-page="household"'), "Household page missing");
+assert(html.includes('href="/companion"'), "Companion link missing");
+assert(html.includes('id="page-manage"') && html.includes('data-page="manage"'), "Manage page missing");
+assert(html.includes('id="railMore"') && html.includes('id="railSheet"') && js.includes("placeRail"), "Mobile More menu missing");
+assert(js.includes("/api/tv/manage/prefs") && js.includes("/api/tv/manage/library"), "Manage API calls missing");
+assert(html.includes('id="wlListsCard"') && js.includes("/api/tv/watchlist/lists"), "Custom lists missing");
+{
+  const companion = fs.readFileSync(path.join(HERE, "companion.html"), "utf8");
+  const companionJs = fs.readFileSync(path.join(HERE, "companion.js"), "utf8");
+  assert(companion.includes('id="newListForm"') && companionJs.includes("/api/tv/watchlist/lists"), "Companion lists missing");
+  assert(companionJs.includes("/api/tv/watchlist/availability"), "Companion availability missing");
+}
 assert(html.includes('id="hhGate"') && html.includes('id="hhShareToggle"') && html.includes('id="hhMemberList"'),
   "Household sharing controls missing");
 assert(html.includes('id="hhSharedList"') && html.includes('id="hhNightProfiles"') && html.includes('id="hhNightRunBtn"'),

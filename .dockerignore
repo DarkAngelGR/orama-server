@@ -5,5 +5,8 @@
 !ui*.html
 !ui*.js
 !ui*.css
+!companion.html
+!companion.js
+!companion.css
 !fonts/
 !fonts/**
