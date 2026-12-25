@@ -3,27 +3,24 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1 \
     DATA_DIR=/data
 
-# Apps2Samsung CLI signs and installs the TV app. A2S_VERSION is a release tag
-# (for example v3.0.0-beta) or "latest": the newest release that ships the CLI.
-ARG A2S_VERSION=latest
+# Apps2Samsung CLI signs and installs the TV app. Pinned to v3.3.1.
+ARG A2S_VERSION=v3.3.1
 ENV A2S_VERSION=${A2S_VERSION}
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
- && python -c 'import io,json,os,stat,tarfile,urllib.request; \
+ && python -c 'import hashlib,io,os,stat,tarfile,urllib.request; \
+assert os.environ.get("A2S_VERSION","v3.3.1")=="v3.3.1", "A2S_VERSION is pinned to v3.3.1"; \
 mach=os.uname().machine; rid={"x86_64":"linux-x64","amd64":"linux-x64","aarch64":"linux-arm64","arm64":"linux-arm64"}.get(mach); \
 assert rid, "unsupported CPU "+mach; \
-ver=os.environ.get("A2S_VERSION","latest"); \
-api="https://api.github.com/repos/Apps2Samsung/Apps2Samsung/releases?per_page=30" if ver=="latest" else "https://api.github.com/repos/Apps2Samsung/Apps2Samsung/releases/tags/"+ver; \
-req=urllib.request.Request(api, headers={"User-Agent":"Orama Server","Accept":"application/vnd.github+json"}); \
-data=json.load(urllib.request.urlopen(req, timeout=60)); \
-rels=data if isinstance(data, list) else [data]; \
-urls=[a["browser_download_url"] for rel in rels if not rel.get("draft") for a in rel.get("assets",[]) if "-cli-" in a.get("name","") and a["name"].endswith("-"+rid+".tar.gz")]; \
-assert urls, "no apps2samsung-cli "+rid+" download found"; \
-print("Apps2Samsung CLI:", urls[0]); \
+hashes={"linux-x64":"385cffe090e76ae956160fc20bef339608e7564dd404e793b4f95616ae448375","linux-arm64":"377de9d64156d1fed7ed71327983db5d2932710f3d28121d01360eef0474702b"}; \
+url="https://github.com/Apps2Samsung/Apps2Samsung/releases/download/v3.3.1/Apps2Samsung.Cli-v3.3.1-"+rid+".tar.gz"; \
+print("Apps2Samsung CLI:", url); \
+blob=urllib.request.urlopen(url, timeout=180).read(); \
+digest=hashlib.sha256(blob).hexdigest(); \
+assert digest==hashes[rid], "Apps2Samsung CLI sha256 mismatch"; \
 os.makedirs("/opt/apps2samsung", exist_ok=True); \
-blob=urllib.request.urlopen(urls[0], timeout=180).read(); \
-tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz").extractall("/opt/apps2samsung"); \
+tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz").extractall("/opt/apps2samsung", filter="data"); \
 cli=next(os.path.join(root, name) for root, dirs, files in os.walk("/opt/apps2samsung") for name in files if name=="apps2samsung-cli"); \
 os.chmod(cli, os.stat(cli).st_mode | stat.S_IEXEC); \
 link="/usr/local/bin/apps2samsung-cli"; \
