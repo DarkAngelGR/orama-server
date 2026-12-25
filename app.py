@@ -3563,6 +3563,7 @@ class Syncer:
             self._invalidate_library(kind)
             with self.cache_lock:
                 self.__dict__.pop("_discover_cache", None)
+                self.__dict__.pop("_ai_candidate_pool", None)   # may still list the title just added
                 self.__dict__.pop("_queue_cache", None)
             log.info("Added %s '%s' requested from a TV by %s", "anime" if anime else kind, title, who)
             self.notify("added", title, year=source.get("year"), who=who, poster=self._poster(source),

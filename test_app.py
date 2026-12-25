@@ -2234,7 +2234,9 @@ def lookup_shape_tests():
                  patch.object(app.Arr, "root_folder", return_value="/tv"), \
                  patch.object(app.Arr, "tag_ids", return_value=[]), \
                  patch.object(app.Arr, "post", return_value={"id": 1}):
+                sy._ai_candidate_pool = [{"kind": "movie", "tmdb": 1}]
                 out = sy.tv_request("show", 55, "ada")
+                assert "_ai_candidate_pool" not in sy.__dict__   # an add drops the AI pool too
             assert out["status"] == "added" and out["title"] == "Odd Show", out
 
             with patch.object(app.Arr, "find", return_value=None), \
