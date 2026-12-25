@@ -2,7 +2,7 @@
 
 ## Phase 3: local-language search, moods, franchise filters, quality analytics
 
-The paired Orama draft PR includes **AI picks** on the existing Search screen
+Orama includes **AI picks** on the existing Search screen
 (for descriptions of at least 3 words), selectable mood presets in Settings,
 franchise-diversified recommendations, and an **AI quality report**. The backend
 uses *metadata ranking*, then a background Hermes ranking call for the next
@@ -80,8 +80,8 @@ history and metadata only. No video files are transferred or analyzed.
 ## 1. Install on the UN1250 (Linux + Docker + Compose)
 
 ~~~bash
-git clone --branch feat/local-ai-recommendations https://github.com/DarkAngelGR/watchlist-sync.git
-cd watchlist-sync/recommendations
+git clone https://github.com/DarkAngelGR/orama-server.git
+cd orama-server/recommendations
 cp .env.example .env
 openssl rand -hex 32
 ~~~
@@ -136,10 +136,9 @@ forward that port from the internet.
 
 ## 2. Configure watchlist-sync on your NAS
 
-Build the watchlist-sync server from this feature branch, or use a future
-released version that includes the integration. The current published
-latest container will NOT have unmerged code. Preserve the current
-watchlist-sync data volume, settings and image backup during upgrades.
+Build Orama Server from `main`, or use a future released version that includes the
+integration. The currently published `latest` image does not have it. Keep your existing data
+volume, settings and an image backup during upgrades.
 
 Add these variables to your *existing* watchlist-sync Compose service
 environment (keep all existing variables and settings):
@@ -158,11 +157,11 @@ environment:
 
 If UI_PASSWORD is not set, only generic Discover is returned and taste feedback
 is disabled to avoid exposing viewing preferences. Use the password on Orama's
-Settings -> Downloads screen as well.
+Settings -> Download service screen as well.
 
 If watchlist-sync uses host networking, the NAS can reach the UN1250 using
 its LAN IP. Never commit these credentials. Rebuild and redeploy the
-feature-branch watchlist-sync service only when you have verified your
+watchlist-sync service only when you have verified your
 existing Compose paths and data-volume backup.
 
 Check the service on the NAS:
@@ -178,8 +177,8 @@ A personalized true result means the configured viewer's history has been
 loaded. The first rank for a given input uses metadata order; a later
 identical request can return the cached Hermes order.
 
-Install the companion Orama PR on a staging TV (its changes are not in main).
-The Orama feature-branch client passes its active, verified profile UUID,
+Install an Orama build from its `main` on the TV.
+The client passes its active, verified profile UUID,
 diversity level and selected mood to the TV discovery endpoint. The server returns personalized rows only
 for configured profiles. When history is available, Home shows "For you · Based
 on your viewing" and, when there are eligible items, "Hidden gems for you".
@@ -187,7 +186,7 @@ If the AI is unavailable, the original "Recommended for you" row remains.
 
 The TV adds "Your taste" on external catalog item details with More like this,
 Less like this, Hide and Clear. Feedback uses the configured watchlist-sync
-UI_PASSWORD; setting the password in Orama Settings -> Downloads is necessary.
+UI_PASSWORD; setting the password in Orama Settings -> Download service is necessary.
 A "Why recommended" note is shown on items ranked by the local engine.
 Settings -> AI discovery cycles exploration from 0 to 100%, and Settings -> AI mood
 chooses the active mood without overwriting long-term preferences. The same
@@ -244,6 +243,6 @@ this is set, it overrides the single-profile variables; unlisted profiles fall
 back to generic Discover. The TV profile UUID is independently validated
 against the signed-in user's Plex or Jellyfin token before routing.
 You can find the active Orama profile UUID in its Settings -> AI profile ID
-row on the companion Orama feature branch. Still keep UI_PASSWORD enabled,
+row. Still keep UI_PASSWORD enabled,
 use a trusted HTTPS LAN endpoint, and protect individual media profiles with
 their own login or PIN.

@@ -20,7 +20,7 @@
   <a href="#what-it-does">What it does</a> &nbsp;·&nbsp;
   <a href="#settings">Settings</a> &nbsp;·&nbsp;
   <a href="#moving-from-watchlist-sync-and-the-installer">Migration</a> &nbsp;·&nbsp;
-  <a href="#optional-ai-ranking-for-orama">AI ranking</a>
+  <a href="recommendations/README.md">AI discovery</a>
 </p>
 
 <br>
@@ -55,11 +55,24 @@ and Bazarr is told about them. The same page installs a new Orama release on a S
   </tr>
 </table>
 
-## Try the 3.0 alpha locally
+## The 3.8 alpha on `main`
 
-The 3.0 work lives in this checkout. The registry instructions below are for
-the published release. Keep your normal installation running separately.
-The alpha uses a new Docker volume, listens on this computer at
+`main` is ahead of the published image. It adds, mostly for Jellyfin households:
+
+- saved titles, named lists and requests with optional approval and limits
+- ready-to-watch checks with Greek subtitle retries
+- followed people, shared filmography, franchise completion and a release calendar
+- household sharing and Movie Night, and a phone companion at `/companion`
+- optional [AI discovery](recommendations/README.md) for Orama
+
+It is a prerelease, so the release workflow publishes no image for it. Build it yourself. To
+upgrade a real installation, back up the data volume first and use the new image with your
+existing compose file.
+
+### Try it locally first
+
+The registry instructions further down are for the published release. Keep your normal
+installation running separately. The alpha uses a new Docker volume, listens on this computer at
 [localhost:18789](http://127.0.0.1:18789) and disables the old installer port.
 
 1. Copy the two alpha settings from [.env.example](.env.example) into a local
@@ -69,8 +82,7 @@ The alpha uses a new Docker volume, listens on this computer at
 2. Build from this directory and start the alpha.
 
    ```sh
-   docker build -t orama-server:3.0.0-alpha.2 .
-   docker compose -f compose.alpha.yaml up -d --no-build
+   docker compose -f compose.alpha.yaml up -d --build
    ```
 
 3. Open the local link and use any username with the alpha password.
@@ -142,7 +154,7 @@ session to anyone able to observe that traffic. Never expose the dashboard
 to the public internet. Use a separate test account and a trusted device.
 
 On the matching TV beta, enter the server address with its port under
-**Settings → Downloads** and use the alpha password. The default alpha
+**Settings › Download service** and use the alpha password. The default alpha
 port is `18789`. The TV uses the current Jellyfin profile for saved titles.
 Use **Save** for later and **Request** only to submit a download request.
 The regular installer does not install these beta packages.
@@ -289,10 +301,14 @@ has no secrets. `200` means ok. `503` means degraded or down.
 
 ### Optional AI ranking for Orama
 
+There are two separate options. The [AI discovery service](recommendations/README.md) powers
+personalised Home rows and description search. The setting below only re-orders Orama's
+library recommendations with a model you choose.
+
 Set `UI_PASSWORD`, `RECOMMEND_URL` (the full URL of a chat completions endpoint), and `RECOMMEND_MODEL`
 in the container environment. Set `RECOMMEND_API_KEY` when the endpoint requires a bearer token.
 Choose a model endpoint reachable from the container. With a recent Orama build, add the companion
-password under **Settings › Downloads**, then enable **AI recommendations** for the current viewer.
+password under **Settings › Download service**, then enable **AI recommendations** for the current viewer.
 
 Orama sends preferred genres, the just-watched title when available, and a shortlist of playable
 or requestable titles. A hosted model provider receives that selection. The recommendation endpoint
