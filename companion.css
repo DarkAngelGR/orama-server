@@ -54,6 +54,7 @@ button.ghost { background: transparent; }
 #newListForm button { grid-column: auto; }
 .row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .stack { display: grid; gap: 10px; }
+#readyBox:not(:empty) { margin-bottom: 10px; }
 .card {
   background: var(--raised); border: 1px solid var(--line); border-radius: 16px; padding: 14px;
 }

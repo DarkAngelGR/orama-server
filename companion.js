@@ -107,7 +107,7 @@ $("#searchForm").addEventListener("submit", async e => {
       const id = kind === "show" ? (item.tvdb || item.id) : (item.tmdb || item.id);
       const title = item.title || item.name || "Untitled";
       const year = item.year ? " · " + item.year : "";
-      const status = item.status || item.arrStatus || "";
+      const status = {have: "In library", requested: "Requested"}[item.status] || "";
       return card(title, (kind === "show" ? "Show" : "Movie") + year + (status ? " · " + status : ""),
         '<button type="button" data-save="' + esc(kind) + ":" + esc(id) + '" data-title="' + esc(title) +
         '" data-year="' + esc(item.year || "") + '">Save</button>' +
