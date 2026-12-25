@@ -2999,8 +2999,10 @@ class Syncer:
         trending shows when a TMDB key is set. {'sections': [{id, title, items}]}."""
         with self.cache_lock:
             hit = getattr(self, "_discover_cache", None)
-            if hit and time.time() - hit[0] < self.DISCOVER_TTL:
-                return self._rank_discover(hit[1], viewer, diversity, mood=mood)
+            gen = self._library_gen
+        # Ranking calls the recommender: never hold the shared lock across it.
+        if hit and time.time() - hit[0] < self.DISCOVER_TTL:
+            return self._rank_discover(hit[1], viewer, diversity, mood=mood)
         cfg = Config(self.settings.all())
         trending_m, popular, recommended, shows, notes = [], [], [], [], []
         if cfg.radarr.enabled:
@@ -3041,16 +3043,19 @@ class Syncer:
             {"id": "popular", "title": "Popular movies", "items": [m for m in popular if m not in trending_m][:30]},
         ]
         res = {"sections": [x for x in sections if x["items"]], "notes": notes}
-        self._ai_candidate_pool = []
+        pool = []
         # Only fetch extended catalog candidates when personalization is enabled.
         if cfg.tmdb_key and (os.getenv("RECOMMENDER_URL") or os.getenv("RECOMMENDER_PROFILES_FILE")):
             try:
                 known = self._library(Arr("Radarr", cfg.radarr), "movie") if cfg.radarr.enabled else {}
-                self._ai_candidate_pool = self._more_movie_candidates(cfg.tmdb_key, known)
+                pool = self._more_movie_candidates(cfg.tmdb_key, known)
             except (requests.RequestException, LookupError) as exc:
                 log.warning("Extended discovery unavailable: %s", type(exc).__name__)
         with self.cache_lock:
-            self._discover_cache = (time.time(), res)
+            # A title added while this was loading must not come back from the cache.
+            if gen == self._library_gen:
+                self._discover_cache = (time.time(), res)
+                self._ai_candidate_pool = pool
         return self._rank_discover(res, viewer, diversity, mood=mood)
 
     def _ai_search_candidates(self, query, mood):
@@ -5101,10 +5106,10 @@ def make_handler(syncer, ui_password):
                 try:
                     diversity = max(0, min(100, int((qs.get("diversity") or ["35"])[0])))
                     return self._send(200, syncer.tv_ai_search(verified, query, mood, diversity))
-                except (ValueError, TypeError) as exc:
-                    return self._send(400, {"error": str(exc)[:120]})
                 except requests.RequestException:
                     return self._send(502, {"error": "AI search unavailable"})
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"error": str(exc)[:120]})
             if p == "/api/tv/ai/stats":
                 qs = parse_qs(urlparse(self.path).query)
                 supplied = (qs.get("viewer") or [""])[0][:128]
@@ -5113,10 +5118,10 @@ def make_handler(syncer, ui_password):
                     return self._send(403, {"error": "verified profile required"})
                 try:
                     return self._send(200, syncer.tv_ai_stats(verified))
-                except ValueError as exc:
-                    return self._send(400, {"error": str(exc)[:120]})
                 except requests.RequestException:
                     return self._send(502, {"error": "AI metrics unavailable"})
+                except ValueError as exc:
+                    return self._send(400, {"error": str(exc)[:120]})
             if p == "/api/tv/discover":
                 qs = parse_qs(urlparse(self.path).query)
                 viewer = (qs.get("viewer") or [""])[0][:128]
@@ -5373,10 +5378,10 @@ def make_handler(syncer, ui_password):
                 try:
                     return self._send(200, syncer.tv_ai_event(
                         verified, body.get("event"), body.get("source"), body.get("count", 1)))
-                except (ValueError, TypeError) as exc:
-                    return self._send(400, {"error": str(exc)[:120]})
                 except requests.RequestException:
                     return self._send(502, {"error": "local AI metrics unavailable"})
+                except (ValueError, TypeError) as exc:
+                    return self._send(400, {"error": str(exc)[:120]})
             if p == "/api/tv/feedback":
                 # Personal feedback requires an authenticated LAN-only TV API.
                 if not ui_password:
@@ -5389,10 +5394,10 @@ def make_handler(syncer, ui_password):
                     return self._send(200, syncer.tv_feedback(
                         verified, body.get("kind"),
                         body.get("id"), body.get("action")))
-                except ValueError as e:
-                    return self._send(400, {"error": str(e)})
                 except requests.RequestException:
                     return self._send(502, {"error": "local AI unavailable"})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
             if p == "/api/tv/sync":
                 # A TV just added something to the Plex Watchlist: sync now.
                 syncer.wake.set()

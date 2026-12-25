@@ -650,6 +650,22 @@ s.settings.update({"tmdb_api_key": "eyJabc"})
 s.__dict__.pop("_discover_cache", None); tmdb_calls.clear()
 call("/api/tv/discover")
 assert tmdb_calls[0][2].get("Authorization") == "Bearer eyJabc" and "api_key" not in tmdb_calls[0][1]
+# ranking runs without the shared lock, and a refresh that raced an add isn't cached
+real_rank, real_library = s._rank_discover, s._library
+def unlocked_rank(res, *a, **kw):
+    assert not s.cache_lock.locked()
+    return res
+s._rank_discover = unlocked_rank
+s.tv_discover()                                # cache hit
+def added_meanwhile(*a, **kw):
+    out = real_library(*a, **kw)
+    s._invalidate_library()
+    return out
+s._library = added_meanwhile
+s.__dict__.pop("_discover_cache", None)
+s.tv_discover()
+assert "_discover_cache" not in s.__dict__
+s._rank_discover, s._library = real_rank, real_library
 requests.Session.request = prev_fake
 requests.get = lambda url, **kw: fake(None, "GET", url, **kw)
 print("discover tests OK")
