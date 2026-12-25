@@ -11,14 +11,33 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: |
+          pip install -r requirements.txt
+          python test_app.py
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: v
@@ -35,11 +54,6 @@ jobs:
           echo "OWNER=$OWNER" >> "$GITHUB_ENV"
         env:
           GH_TOKEN: ${{ github.token }}
-
-      - name: Test
-        run: |
-          pip install -r requirements.txt
-          python test_app.py
 
       - uses: docker/setup-qemu-action@v3
         if: steps.v.outputs.publish == 'true'
