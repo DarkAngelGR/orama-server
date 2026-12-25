@@ -3703,6 +3703,32 @@ class Syncer:
                     return {"status": self._reconcile_auto(arr, attempt) if ext_id == tmdb else "trigger-conflict"}
             return {"status": "not-recorded"}
 
+    def tv_auto_precheck(self, tmdb):
+        """Return a blocking auto-fetch status, or None when a fetch may proceed."""
+        settings = self.settings.all()
+        cfg = Config(settings)
+        if not cfg.auto_fetch:
+            return {"status": "disabled"}
+        if not cfg.radarr.enabled or not cfg.radarr.search:
+            return {"status": "unavailable"}
+        arr = Arr("Radarr", cfg.radarr)
+        if arr.find(tmdb) or arr.queued(tmdb=tmdb):
+            return None
+        folders = arr.get("/rootfolder")
+        try:
+            root = arr.root_folder(folders=folders)
+        except RuntimeError:
+            return {"status": "space-unavailable"}
+        folder = next((f for f in dicts(folders) if f.get("path") == root), None)
+        if not folder:
+            return {"status": "space-unavailable"}
+        free = folder.get("freeSpace")
+        if folder.get("accessible") is not True or type(free) is not int:
+            return {"status": "space-unavailable"}
+        if free < cfg.auto_fetch_free_gib * 1024**3:
+            return {"status": "low-space"}
+        return None
+
     def tv_auto_fetch(self, tmdb, trigger):
         with self.tv_write_lock:
             settings = self.settings.all()
@@ -4033,7 +4059,7 @@ class Syncer:
                 try:
                     response = fn()
                     code = getattr(response, "status_code", 200)
-                    if code >= 400:
+                    if not (200 <= int(code) < 300):
                         raise RuntimeError(f"{label} HTTP {code}")
                     return None
                 except Exception as e:
@@ -4381,7 +4407,7 @@ def tv_web_origin(origin):
     return urlparse(origin).scheme == "file"
 
 
-def command_origin_allowed(origin, host_header, content_type="", method="POST", authorization=""):
+def command_origin_allowed(origin, host_header, content_type="", method="POST", authorization="", path=""):
     """Mutations: this page, curl/scripts, or the TV app. Not another website."""
     if not origin:
         return True
@@ -4391,9 +4417,11 @@ def command_origin_allowed(origin, host_header, content_type="", method="POST", 
         ctype = (content_type or "").split(";", 1)[0].strip().lower()
         if ctype == "application/json":
             return True
-        # Already-installed TVs POST /api/updates/check with no body and no
-        # Content-Type. Allow that from Origin null/file:// only with Authorization.
-        return not ctype and bool(authorization)
+        # Already-installed TVs POST the two update-check routes with no body
+        # and no Content-Type. Allow that from Origin null/file:// only with
+        # Authorization. Install and every other route still need JSON.
+        check = path in ("/api/updates/check", "/api/check")
+        return check and not ctype and bool(authorization)
     return origin_matches_host(origin, host_header)
 
 
@@ -5127,7 +5155,7 @@ def make_handler(syncer, ui_password, tv_password=""):
             if command and not command_origin_allowed(
                     self.headers.get("Origin"), self.headers.get("Host"),
                     self.headers.get("Content-Type"), self.command,
-                    self.headers.get("Authorization")):
+                    self.headers.get("Authorization"), self._clean_path()):
                 self._send(403, {"error": "Request from another website refused"})
                 return False
             return True
@@ -6293,16 +6321,19 @@ def make_handler(syncer, ui_password, tv_password=""):
             token = watchlist.token_from_headers(self.headers)
             profile = None
             item = None
+            reserved = False
             if token and not status_only:
                 try:
                     profile = self._watchlist_profile()
                     item = {"kind": "movie", "ext_id": tid, "title": "", "tmdb": tid}
+                    blocked = syncer.tv_auto_precheck(tid)
+                    if blocked:
+                        return self._send(200, blocked)
                     settings = approvals._settings(syncer)
                     if settings.get("request_approval") and not profile.get("admin"):
                         return self._send(200, approvals.submit(syncer, profile, item, profile.get("name") or ""))
-                    approvals.check_limit(syncer.state, profile["id"],
-                                          settings.get("request_limit_day", 0),
-                                          settings.get("request_limit_week", 0))
+                    approvals.reserve_auto(syncer, profile, item, trigger)
+                    reserved = True
                 except approvals.RequestError as e:
                     return self._send(e.status, {"error": e.message})
                 except watchlist.WatchlistError as e:
@@ -6310,14 +6341,18 @@ def make_handler(syncer, ui_password, tv_password=""):
             try:
                 fn = syncer.tv_auto_status if status_only else syncer.tv_auto_fetch
                 result = fn(tid, trigger)
-                if profile and item and isinstance(result, dict) and result.get("status") in (
-                        "added", "already-there", "pending", "searching"):
-                    now = approvals._now()
-                    approvals._reserve(syncer, profile, item, "sent", now, 0, 0)
+                if reserved:
+                    ok = isinstance(result, dict) and result.get("status") in (
+                        "added", "already-there", "pending", "searching")
+                    approvals.finish_auto(syncer, trigger, ok)
                 return self._send(200, result)
             except approvals.RequestError as e:
+                if reserved:
+                    approvals.finish_auto(syncer, trigger, False)
                 return self._send(e.status, {"error": e.message})
             except Exception as e:
+                if reserved:
+                    approvals.finish_auto(syncer, trigger, False)
                 return self._send(502, {"error": safe_err(e, syncer.all_secrets(), limit=150, prefix="Could not verify Radarr availability: ")})
 
         def _recommend(self):
@@ -6515,7 +6550,7 @@ def make_legacy_handler(updater, password, tv_password=""):
             if command and not command_origin_allowed(
                     self.headers.get("Origin"), self.headers.get("Host"),
                     self.headers.get("Content-Type"), self.command,
-                    self.headers.get("Authorization")):
+                    self.headers.get("Authorization"), urlparse(self.path).path):
                 self._send(403, {"error": "request from another website refused"})
                 return False
             return True

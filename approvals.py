@@ -25,6 +25,10 @@ def ensure_table(db):
         "status TEXT NOT NULL, created_at INTEGER NOT NULL, decided_at INTEGER, "
         "decided_by TEXT)"
     )
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS auto_fetch_quota ("
+        "trigger TEXT PRIMARY KEY, profile TEXT NOT NULL, req_id INTEGER NOT NULL)"
+    )
 
 
 def clamp_limit(value, default=0):
@@ -108,15 +112,61 @@ def _insert_locked(state, profile, item, status, now):
     return cur.lastrowid
 
 
-def _reserve(syncer, profile, item, status, now, day_limit, week_limit):
+def _reserve_locked(syncer, profile, item, status, now, day_limit, week_limit):
     day_limit = clamp_limit(day_limit)
     week_limit = clamp_limit(week_limit)
+    if day_limit and _count_locked(syncer.state, profile["id"], now - DAY) >= day_limit:
+        raise RequestError(429, "Daily request limit reached")
+    if week_limit and _count_locked(syncer.state, profile["id"], now - WEEK) >= week_limit:
+        raise RequestError(429, "Weekly request limit reached")
+    return _insert_locked(syncer.state, profile, item, status, now)
+
+
+def _reserve(syncer, profile, item, status, now, day_limit, week_limit):
     with syncer.state.lock, syncer.state.db:
-        if day_limit and _count_locked(syncer.state, profile["id"], now - DAY) >= day_limit:
-            raise RequestError(429, "Daily request limit reached")
-        if week_limit and _count_locked(syncer.state, profile["id"], now - WEEK) >= week_limit:
-            raise RequestError(429, "Weekly request limit reached")
-        return _insert_locked(syncer.state, profile, item, status, now)
+        return _reserve_locked(syncer, profile, item, status, now, day_limit, week_limit)
+
+
+_ACTIVE = ("pending", "approved", "sent", "sending", "approving")
+
+
+def reserve_auto(syncer, profile, item, trigger):
+    """Take one quota slot for this Jellyfin auto-fetch trigger, or reuse it."""
+    settings = _settings(syncer)
+    now = _now()
+    day_limit = settings.get("request_limit_day", 0)
+    week_limit = settings.get("request_limit_week", 0)
+    with syncer.state.lock, syncer.state.db:
+        row = syncer.state.db.execute(
+            "SELECT req_id FROM auto_fetch_quota WHERE trigger=?", (trigger,)
+        ).fetchone()
+        if row:
+            existing = syncer.state.db.execute(
+                "SELECT status FROM request_queue WHERE id=?", (row[0],)
+            ).fetchone()
+            if existing and existing[0] in _ACTIVE:
+                return row[0]
+        req_id = _reserve_locked(syncer, profile, item, "sending", now, day_limit, week_limit)
+        syncer.state.db.execute(
+            "INSERT OR REPLACE INTO auto_fetch_quota (trigger, profile, req_id) VALUES (?,?,?)",
+            (trigger, profile["id"], req_id),
+        )
+        return req_id
+
+
+def finish_auto(syncer, trigger, ok):
+    with syncer.state.lock, syncer.state.db:
+        row = syncer.state.db.execute(
+            "SELECT req_id FROM auto_fetch_quota WHERE trigger=?", (trigger,)
+        ).fetchone()
+        if not row:
+            return
+        syncer.state.db.execute(
+            "UPDATE request_queue SET status=? WHERE id=? AND status='sending'",
+            ("sent" if ok else "failed", row[0]),
+        )
+        if not ok:
+            syncer.state.db.execute("DELETE FROM auto_fetch_quota WHERE trigger=?", (trigger,))
 
 
 def _set_status(state, req_id, status, decided_by="", now=None):

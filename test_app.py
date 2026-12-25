@@ -2627,6 +2627,14 @@ def notify_tests():
                 err = sy._deliver({"ntfy_url": "", "ntfy_token": "", "discord_webhook": hook,
                                    "title": "Failed: Inception", "body": "Download stalled", "poster": ""}, retries=3)
             assert isinstance(err, str) and "supersecret" not in err
+
+            class Redirect:
+                status_code = 302
+
+            with patch("app.requests.post", lambda *a, **k: Redirect()), patch("app.time.sleep", lambda _s: None):
+                err = sy._deliver({"ntfy_url": "https://ntfy.example/house", "ntfy_token": "",
+                                   "discord_webhook": "", "title": "Hi", "body": "", "poster": ""}, retries=1)
+            assert isinstance(err, str) and "302" in err
             logged = " ".join(str(c.args) for c in warn.call_args_list)
             assert "supersecret" not in logged and "[REDACTED]" in logged
 
@@ -3733,6 +3741,7 @@ def native_watchlist_tests():
     import logging
     import sqlite3
     from http.server import BaseHTTPRequestHandler
+    from unittest.mock import patch
 
     OPEN_POLICY = {"IsDisabled": False, "EnableMediaPlayback": True, "EnableAllFolders": True, "MaxParentalRating": None, "BlockedTags": [],
                    "AllowedTags": [], "BlockUnratedItems": [], "BlockedMediaFolders": []}
@@ -4134,19 +4143,75 @@ def native_watchlist_tests():
         assert code != 403, plex_request
         code, plex_delete, _ = wl("/api/tv/delete", {"kind": "movie", "tmdb": 27205})
         assert code != 403, plex_delete
-        s.settings.update({"request_approval": True, "request_limit_day": 0})
+        s.settings.update({"request_approval": True, "request_limit_day": 0, "auto_fetch": True})
         s.cfg = app.Config(s.settings.all())
         try:
-            code, pending_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-auto"},
-                                       token="tok-ada-secret")
-            assert code == 200 and pending_auto.get("status") == "pending", pending_auto
-            s.settings.update({"request_approval": False, "request_limit_day": 1})
-            s.cfg = app.Config(s.settings.all())
-            code, limited_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 155, "triggerId": "ada-auto-2"},
-                                       token="tok-ada-secret")
-            assert code == 429, (code, limited_auto)
+            with patch.object(s, "tv_auto_precheck", return_value=None):
+                code, pending_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-auto"},
+                                           token="tok-ada-secret")
+                assert code == 200 and pending_auto.get("status") == "pending", pending_auto
+                s.settings.update({"request_approval": False, "request_limit_day": 1})
+                s.cfg = app.Config(s.settings.all())
+                code, limited_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 155, "triggerId": "ada-auto-2"},
+                                           token="tok-ada-secret")
+                assert code == 429, (code, limited_auto)
         finally:
-            s.settings.update({"request_approval": False, "request_limit_day": 0})
+            s.settings.update({"request_approval": False, "request_limit_day": 0, "auto_fetch": False})
+            s.cfg = app.Config(s.settings.all())
+
+        s.settings.update({"request_approval": True, "auto_fetch": False})
+        s.cfg = app.Config(s.settings.all())
+        try:
+            code, disabled_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-auto-off"},
+                                       token="tok-ada-secret")
+            assert code == 200 and disabled_auto.get("status") == "disabled", disabled_auto
+            s.settings.update({"auto_fetch": True, "auto_fetch_free_gib": 50})
+            s.cfg = app.Config(s.settings.all())
+            with patch.object(s, "tv_auto_precheck", return_value={"status": "low-space"}):
+                code, space_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-auto-space"},
+                                         token="tok-ada-secret")
+            assert code == 200 and space_auto.get("status") == "low-space", space_auto
+        finally:
+            s.settings.update({"request_approval": False, "auto_fetch": False})
+            s.cfg = app.Config(s.settings.all())
+
+        s.settings.update({"request_approval": False, "request_limit_day": 1, "auto_fetch": True})
+        s.cfg = app.Config(s.settings.all())
+        approvals.ensure_table(s.state.db)
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_fetch(tid, trigger):
+            started.set()
+            release.wait(2)
+            return {"status": "added"}
+
+        try:
+            with patch.object(s, "tv_auto_precheck", return_value=None), \
+                 patch.object(s, "tv_auto_fetch", side_effect=slow_fetch):
+                results = []
+
+                def run(trig, tmdb):
+                    results.append((trig, tmdb, wl("/api/tv/auto-fetch", {"tmdb": tmdb, "triggerId": trig},
+                                                   token="tok-bea-secret")))
+
+                t1 = threading.Thread(target=run, args=("bea-par-1", 101))
+                t1.start()
+                assert started.wait(2)
+                t2 = threading.Thread(target=run, args=("bea-par-2", 102))
+                t2.start()
+                t2.join(2)
+                release.set()
+                t1.join(2)
+                codes = sorted(r[2][0] for r in results)
+                assert codes == [200, 429], results
+                winner = next(r for r in results if r[2][0] == 200)
+                code, again, _ = wl("/api/tv/auto-fetch", {"tmdb": winner[1], "triggerId": winner[0]},
+                                    token="tok-bea-secret")
+                assert code == 200, (code, again)
+        finally:
+            release.set()
+            s.settings.update({"request_limit_day": 0, "auto_fetch": False})
             s.cfg = app.Config(s.settings.all())
 
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
@@ -6286,6 +6351,20 @@ def review_fix_tests():
         conn.close()
         conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
         conn.request("POST", "/api/updates/check", body=b"", headers={"Origin": "null"})
+        res = conn.getresponse()
+        assert res.status == 403, res.status
+        res.read()
+        conn.close()
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("POST", "/api/updates/install", body=b"",
+                     headers={"Authorization": auth, "Origin": "null"})
+        res = conn.getresponse()
+        assert res.status == 403, res.status
+        res.read()
+        conn.close()
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("POST", "/api/tv/sync", body=b"",
+                     headers={"Authorization": auth, "Origin": "file://"})
         res = conn.getresponse()
         assert res.status == 403, res.status
         res.read()
