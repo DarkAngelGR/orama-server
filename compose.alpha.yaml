@@ -8,6 +8,7 @@ services:
       - "${ORAMA_ALPHA_BIND_IP:-127.0.0.1}:${ORAMA_ALPHA_PORT:-18789}:8789"
     environment:
       UI_PASSWORD: ${ORAMA_ALPHA_PASSWORD:?Set a separate password for the alpha}
+      TV_PASSWORD: ${ORAMA_ALPHA_TV_PASSWORD:-}
       JELLYFIN_URL: ${JELLYFIN_URL:?Set the Jellyfin base URL reachable from Docker}
       ORAMA_IMPORT_PLEX_TOKEN: ${ORAMA_IMPORT_PLEX_TOKEN:-}
       INSTALLER_PORT: "0"

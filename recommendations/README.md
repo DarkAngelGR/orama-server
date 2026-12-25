@@ -21,7 +21,7 @@ Hermes is not contacted by that script.
 
 **Personalized features now fail closed until all of the following are set:**
 
-1. `UI_PASSWORD` is set on NAS watchlist-sync and configured in Orama.
+1. `UI_PASSWORD` is set on NAS watchlist-sync and configured in Orama. `TV_PASSWORD` also works for the TV.
 2. `RECOMMENDER_AUTH_PROVIDER=plex` for Plex or `jellyfin` for Jellyfin is set
    on NAS watchlist-sync. With Jellyfin also set
    `RECOMMENDER_JELLYFIN_URL=http://NAS_IP:8096` (or its trusted HTTPS URL).
@@ -155,9 +155,9 @@ environment:
   # TMDB_API_KEY: "..."  # optional, expands movie discovery
 ~~~
 
-If UI_PASSWORD is not set, only generic Discover is returned and taste feedback
-is disabled to avoid exposing viewing preferences. Use the password on Orama's
-Settings -> Download service screen as well.
+Orama Server requires UI_PASSWORD (or PASSWORD) to start. Taste feedback and
+personal Discover also need that password, or TV_PASSWORD, on Orama's
+Settings -> Download service screen.
 
 If watchlist-sync uses host networking, the NAS can reach the UN1250 using
 its LAN IP. Never commit these credentials. Rebuild and redeploy the
@@ -186,7 +186,7 @@ If the AI is unavailable, the original "Recommended for you" row remains.
 
 The TV adds "Your taste" on external catalog item details with More like this,
 Less like this, Hide and Clear. Feedback uses the configured watchlist-sync
-UI_PASSWORD; setting the password in Orama Settings -> Download service is necessary.
+UI_PASSWORD or TV_PASSWORD; setting the password in Orama Settings -> Download service is necessary.
 A "Why recommended" note is shown on items ranked by the local engine.
 Settings -> AI discovery cycles exploration from 0 to 100%, and Settings -> AI mood
 chooses the active mood without overwriting long-term preferences. The same

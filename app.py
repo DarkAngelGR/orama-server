@@ -4948,7 +4948,96 @@ def rank_recommendations(url, model, data, allowed):
     return {"picks": chosen}
 
 
-def make_handler(syncer, ui_password):
+# Paths the TV app in orama/app/js actually calls. TV_PASSWORD may use only these.
+TV_GET_PATHS = frozenset({
+    "/api/tv",
+    "/api/tv/queue",
+    "/api/tv/auto-fetch",
+    "/api/tv/collection",
+    "/api/tv/upcoming",
+    "/api/tv/lookup",
+    "/api/tv/ai/search",
+    "/api/tv/ai/stats",
+    "/api/tv/discover",
+    "/api/tv/watchlist/status",
+    "/api/tv/watchlist/session",
+    "/api/tv/watchlist",
+    "/api/tv/watchlist/subtitles",
+    "/api/tv/watchlist/lists",
+    "/api/tv/watchlist/lists/items",
+    "/api/tv/watchlist/availability",
+    "/api/tv/watchlist/follows",
+    "/api/tv/household/profiles",
+    "/api/tv/household/list",
+    "/api/tv/household/movie-night",
+    "/api/tv/person/shared",
+    "/api/tv/person",
+    "/api/tv/subtitles",
+    "/api/updates/status",
+})
+TV_POST_PATHS = frozenset({
+    "/api/tv/recommend",
+    "/api/tv/sync",
+    "/api/tv/subtitles/download",
+    "/api/tv/feedback",
+    "/api/tv/ai/event",
+    "/api/tv/request",
+    "/api/tv/search-again",
+    "/api/tv/auto-fetch",
+    "/api/tv/log",
+    "/api/tv/watchlist",
+    "/api/tv/watchlist/remove",
+    "/api/tv/watchlist/request",
+    "/api/tv/watchlist/subtitles/retry",
+    "/api/tv/watchlist/follows",
+    "/api/tv/watchlist/follows/remove",
+    "/api/tv/household/sharing",
+    "/api/updates/check",
+    "/api/updates/install",
+})
+TV_LEGACY_GET_PATHS = frozenset({"/api/status"})
+TV_LEGACY_POST_PATHS = frozenset({"/api/check", "/api/install"})
+TV_DELETE_REFUSED = "Delete from the dashboard."
+
+
+def passwords_match(given, expected):
+    if not expected or given is None:
+        return False
+    try:
+        return hmac.compare_digest(given, expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def basic_password(header):
+    if not header or not header.startswith("Basic "):
+        return None
+    try:
+        decoded = base64.b64decode(header[6:]).decode()
+        _, pw = decoded.split(":", 1)
+        return pw
+    except Exception:
+        return None
+
+
+def tv_path_allowed(method, path, legacy=False):
+    verb = "GET" if method == "HEAD" else method
+    if legacy:
+        if verb == "GET":
+            return path in TV_LEGACY_GET_PATHS
+        if verb == "POST":
+            return path in TV_LEGACY_POST_PATHS
+        return False
+    if verb == "GET":
+        return path in TV_GET_PATHS
+    if verb == "POST":
+        return path in TV_POST_PATHS
+    return False
+
+
+def make_handler(syncer, ui_password, tv_password=""):
+    tv_password = tv_password or ""
+    feature_password = ui_password or tv_password
     with open(os.path.join(HERE, "ui.html"), "rb") as f:
         page = f.read()
 
@@ -5037,16 +5126,19 @@ def make_handler(syncer, ui_password):
 
         def _authed(self):
             p = self._clean_path()
+            self._auth_kind = "open"
             if not ui_password or p in ("/health", "/health/full"):
                 return True
-            hdr = self.headers.get("Authorization", "")
-            if hdr.startswith("Basic "):
-                try:
-                    _, pw = base64.b64decode(hdr[6:]).decode().split(":", 1)
-                    if hmac.compare_digest(pw, ui_password):
-                        return True
-                except Exception:
-                    pass
+            given = basic_password(self.headers.get("Authorization", ""))
+            if passwords_match(given, ui_password):
+                self._auth_kind = "ui"
+                return True
+            if passwords_match(given, tv_password):
+                self._auth_kind = "tv"
+                if tv_path_allowed(self.command, p):
+                    return True
+                self._send(403, {"error": TV_DELETE_REFUSED if p == "/api/tv/delete" else "This TV login cannot use that"})
+                return False
             ip = client_ip(self)
             note_auth_failure(ip)
             if auth_failures_exceeded(ip):
@@ -5080,7 +5172,7 @@ def make_handler(syncer, ui_password):
             # Basic UI auth is necessary but does not identify a specific user.
             # A second independently verified media-user token is required.
             token = self.headers.get("X-Orama-Profile-Token") or ""
-            if ui_password and syncer._ai_verified(supplied, token):
+            if feature_password and syncer._ai_verified(supplied, token):
                 return supplied
             return ""
 
@@ -5170,9 +5262,9 @@ def make_handler(syncer, ui_password):
                 })
             if p == "/api/tv":
                 info = syncer.tv_info()
-                info["search_again"] = bool(ui_password)
+                info["search_again"] = bool(feature_password)
                 cfg = Config(syncer.settings.all())
-                info["auto_fetch"] = bool(ui_password and cfg.auto_fetch and cfg.radarr.enabled and cfg.radarr.search and not cfg.dry_run)
+                info["auto_fetch"] = bool(feature_password and cfg.auto_fetch and cfg.radarr.enabled and cfg.radarr.search and not cfg.dry_run)
                 return self._send(200, info)
             if p == "/api/tv/queue":
                 return self._send(200, syncer.tv_queue())
@@ -5495,7 +5587,7 @@ def make_handler(syncer, ui_password):
                 syncer.wake.set()
                 return self._send(202, {"queued": True})
             if p == "/api/tv/ai/event":
-                if not ui_password:
+                if not feature_password:
                     return self._send(403, {"error": "UI_PASSWORD required"})
                 supplied = str(body.get("viewer") or "")[:128]
                 verified = self._ai_viewer(supplied)
@@ -5510,7 +5602,7 @@ def make_handler(syncer, ui_password):
                     return self._send(400, {"error": str(exc)[:120]})
             if p == "/api/tv/feedback":
                 # Personal feedback requires an authenticated LAN-only TV API.
-                if not ui_password:
+                if not feature_password:
                     return self._send(403, {"error": "UI_PASSWORD is required for AI feedback"})
                 try:
                     supplied = str(body.get("viewer") or "")[:128]
@@ -5554,7 +5646,7 @@ def make_handler(syncer, ui_password):
                 return self._auto_fetch(body.get("tmdb"), body.get("triggerId"))
             if p in ("/api/tv/request", "/api/tv/search-again"):
                 search_again = p.endswith("/search-again")
-                if search_again and not ui_password:
+                if search_again and not feature_password:
                     return self._send(403, {"error": "Set a Watchlist Sync password to allow Search again"})
                 if not self._jellyfin_request_gate():
                     return
@@ -5698,7 +5790,7 @@ def make_handler(syncer, ui_password):
             return self._send(err.status, {"error": err.message})
 
         def _watchlist_ready(self):
-            watchlist.require_feature(ui_password)
+            watchlist.require_feature(feature_password)
 
         def _watchlist_profile(self):
             self._watchlist_ready()
@@ -5853,7 +5945,13 @@ def make_handler(syncer, ui_password):
         def _jellyfin_request_gate(self):
             # Plex TVs send no Jellyfin token. A Jellyfin TV that does must use
             # an unrestricted profile that is allowed to request titles.
-            if not watchlist.token_from_headers(self.headers):
+            token = watchlist.token_from_headers(self.headers)
+            if getattr(self, "_auth_kind", "") == "tv" and not token:
+                cfg = Config(syncer.settings.all())
+                if watchlist.jellyfin_base() and not cfg.plex_token:
+                    self._send(403, {"error": "Jellyfin profile required"})
+                    return False
+            if not token:
                 return True
             try:
                 profile = self._watchlist_profile()
@@ -5867,7 +5965,7 @@ def make_handler(syncer, ui_password):
         def _watchlist_status(self):
             cfg = Config(syncer.settings.all())
             lookup = bool(cfg.radarr.enabled or cfg.sonarr.enabled)
-            return self._send(200, watchlist.feature_status(ui_password, lookup))
+            return self._send(200, watchlist.feature_status(feature_password, lookup))
 
         def _watchlist_session(self):
             try:
@@ -6284,17 +6382,32 @@ def ui_password():
     return os.environ.get("UI_PASSWORD", "") or os.environ.get("PASSWORD", "")
 
 
+def tv_password():
+    """Optional limited TV login. Empty means the TV still uses UI_PASSWORD."""
+    return os.environ.get("TV_PASSWORD", "") or ""
+
+
 def installer_port():
-    raw = os.environ.get("INSTALLER_PORT", "8790")
+    raw = os.environ.get("INSTALLER_PORT", "0")
     try:
-        port = int(raw if raw not in (None, "") else 8790)
+        port = int(raw if raw not in (None, "") else 0)
     except (TypeError, ValueError):
-        return 8790
+        return 0
     return port
 
 
-def make_legacy_handler(updater, password):
+def require_http_password(password, tv=""):
+    """Refuse to serve HTTP without a dashboard password, or with a reused TV password."""
+    if not password:
+        raise SystemExit("Set UI_PASSWORD or PASSWORD. Orama Server will not start without a password.")
+    if tv and passwords_match(tv, password):
+        raise SystemExit("TV_PASSWORD must differ from UI_PASSWORD.")
+    return password, tv
+
+
+def make_legacy_handler(updater, password, tv_password=""):
     """Old installer paths on INSTALLER_PORT, for TVs that still call port 8790."""
+    tv_password = tv_password or ""
 
     class Legacy(BaseHTTPRequestHandler):
         timeout = REQUEST_READ_TIMEOUT
@@ -6324,14 +6437,15 @@ def make_legacy_handler(updater, password):
         def _authed(self):
             if not password:
                 return True
-            h = self.headers.get("Authorization", "")
-            if h.startswith("Basic "):
-                try:
-                    _, _, given = base64.b64decode(h[6:]).decode().partition(":")
-                    if hmac.compare_digest(given.encode(), password.encode()):
-                        return True
-                except (ValueError, UnicodeDecodeError):
-                    pass
+            given = basic_password(self.headers.get("Authorization", ""))
+            if passwords_match(given, password):
+                return True
+            if passwords_match(given, tv_password):
+                path = urlparse(self.path).path
+                if tv_path_allowed(self.command, path, legacy=True):
+                    return True
+                self._send(403, {"error": "This TV login cannot use that"})
+                return False
             ip = client_ip(self)
             note_auth_failure(ip)
             if auth_failures_exceeded(ip):
@@ -6412,23 +6526,30 @@ def main():
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     syncer = Syncer(os.environ.get("DATA_DIR", "/data"))
+    once = "--once" in sys.argv
     password = ui_password()
-    port = int(os.environ.get("PORT", os.environ.get("STATUS_PORT", "8789")))
-    srv = BoundedThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, password))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    log.info("Orama Server on http://<this-host>:%d", port)
-    legacy = installer_port()
-    if legacy and legacy != port:
+    tv = tv_password()
+    if not once:
         try:
-            leg = BoundedThreadingHTTPServer(("0.0.0.0", legacy), make_legacy_handler(syncer.updater, password))
-        except OSError:
-            log.exception("Legacy updater port %s is not available", legacy)
-        else:
-            threading.Thread(target=leg.serve_forever, daemon=True).start()
-            log.info("Orama Server legacy updater API on port %d", legacy)
+            password, tv = require_http_password(password, tv)
+        except SystemExit as e:
+            log.error("%s", e)
+            raise
+        port = int(os.environ.get("PORT", os.environ.get("STATUS_PORT", "8789")))
+        srv = BoundedThreadingHTTPServer(("0.0.0.0", port), make_handler(syncer, password, tv))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        log.info("Orama Server on http://<this-host>:%d", port)
+        legacy = installer_port()
+        if legacy and legacy != port:
+            try:
+                leg = BoundedThreadingHTTPServer(("0.0.0.0", legacy), make_legacy_handler(syncer.updater, password, tv))
+            except OSError:
+                log.exception("Legacy updater port %s is not available", legacy)
+            else:
+                threading.Thread(target=leg.serve_forever, daemon=True).start()
+                log.info("Orama Server legacy updater API on port %d", legacy)
     syncer.updater.start()
 
-    once = "--once" in sys.argv
     while True:
         try:
             syncer.run_once()

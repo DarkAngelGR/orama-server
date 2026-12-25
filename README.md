@@ -173,6 +173,7 @@ services:
     environment:
       - TZ=Europe/London
       - UI_PASSWORD=change-me
+      # - TV_PASSWORD=tv-change-me
     volumes:
       - ./data:/data
     restart: unless-stopped
@@ -206,13 +207,18 @@ Removing a title from a watchlist does not delete it. Excluding someone can. The
 
 ## Settings
 
-Values saved on the page win over the environment. `UI_PASSWORD` locks the page and the TV API
-(HTTP Basic, any username; the TV sends `flexplex:<password>`). The installer's `PASSWORD` is
-accepted as the same thing.
+Values saved on the page win over the environment. `UI_PASSWORD` is required and locks the page
+and the API (HTTP Basic, any username; the TV sends `flexplex:<password>`). The installer's
+`PASSWORD` is accepted as the same thing. Optional `TV_PASSWORD` is a limited login for the TV
+app: browse, status, request, search-again, watchlist and lists, household, AI, logs, and TV
+updates. It cannot open the dashboard, read or change settings, approve requests, delete library
+files, or configure the certificate or installer. `TV_PASSWORD` must differ from `UI_PASSWORD`.
+Existing TVs keep working with `UI_PASSWORD` until you change the password on the TV.
 
 | Variable | Default | |
 | --- | --- | --- |
-| `UI_PASSWORD` | (none) | Password for the page and the API. `PASSWORD` works too. |
+| `UI_PASSWORD` | (required) | Password for the page and the full API. `PASSWORD` works too. The server will not start without it. |
+| `TV_PASSWORD` | (none) | Optional limited TV login. Must differ from `UI_PASSWORD`. |
 | `PORT` | `8789` | Web UI and API |
 | `TZ` | (container) | Time zone |
 | `SYNC_INTERVAL_MINUTES` | `15` | How often to read watchlists |
@@ -229,7 +235,7 @@ accepted as the same thing.
 | `ALLOW_REINSTALL` | `false` | Let Apps2Samsung remove and reinstall. This erases Orama's settings and sign-in on the TV. |
 | `GITHUB_REPO` | `DarkAngelGR/orama` | Where releases come from |
 | `GITHUB_TOKEN` | | Read-only token, only if that repo is private |
-| `INSTALLER_PORT` | `8790` | Old installer paths for TVs that still call port 8790. Set `0` to turn it off. |
+| `INSTALLER_PORT` | `0` | Old installer paths for TVs that still call port 8790. Off unless you set a port. |
 | `ALLOWED_HOSTS` | | Extra host names, comma-separated |
 | `A2S_BIN` | `apps2samsung-cli` | Installer binary, if it is not on `PATH` |
 
@@ -257,7 +263,7 @@ Updater calls report `"product": "flexplex-installer"` and `"server": "orama-ser
 | `POST /api/updates/check` | Look for a release now. Returns the same object. |
 | `POST /api/updates/install` | Body `{"version": "1.2.3"}` optional. `202` started, `409` already busy, `400` bad version. |
 
-Port 8790 still serves the old paths: `GET /health`, `GET /api/status`, `POST /api/check`, `POST /api/install`.
+Set `INSTALLER_PORT=8790` to serve the old paths: `GET /health`, `GET /api/status`, `POST /api/check`, `POST /api/install`.
 
 Cross-origin calls are allowed from the TV app and from other devices on your network, not from other websites.
 
@@ -269,11 +275,12 @@ Cross-origin calls are allowed from the TV app and from other devices on your ne
 4. Move `TV_IP`, `AUTO_INSTALL`, `CHECK_HOURS`, `ALLOW_REINSTALL`, `GITHUB_REPO` and `GITHUB_TOKEN` onto this service. `PASSWORD` still works; `UI_PASSWORD` is the name used here.
 5. Start it, then remove the old installer container. Developer Mode on the TV already points at this machine. Leave it.
 
-Old Orama builds that call port 8790 keep working. New builds use port 8789 and `/api/updates/`.
+Old Orama builds that call port 8790 need `INSTALLER_PORT=8790`. New builds use port 8789 and `/api/updates/`.
 
 ## Security
 
-Set a password. Keep the server on your home network or a VPN such as Tailscale. It refuses
+Set `UI_PASSWORD` (or `PASSWORD`). The server will not start without it. Optional `TV_PASSWORD`
+gives the TV a limited login. Keep the server on your home network or a VPN such as Tailscale. It refuses
 requests that another website could make through your browser, and it only answers to an IP
 address or a local name (`nas.local`, a bare machine name, a Tailscale `*.ts.net` name). Add any
 other name to `ALLOWED_HOSTS`.

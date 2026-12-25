@@ -14,7 +14,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Test
         run: |
           pip install -r requirements.txt
           python test_app.py
+          node test_dashboard.mjs

@@ -6073,5 +6073,166 @@ def security_hardening_tests():
 
 security_hardening_tests()
 
+
+def tv_login_and_password_tests():
+    import base64 as b64
+    from unittest.mock import patch
+
+    ui_pw, tv_pw = "ui-secret", "tv-secret"
+    ui_auth = {"Authorization": "Basic " + b64.b64encode(("dash:" + ui_pw).encode()).decode()}
+    tv_auth = {"Authorization": "Basic " + b64.b64encode(("tv:" + tv_pw).encode()).decode(),
+               "Content-Type": "application/json"}
+
+    def hit(server, path, method="GET", headers=None, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(server + path, data=data, method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req) as r:
+                raw = r.read()
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except Exception:
+                    parsed = raw
+                return r.status, parsed
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                parsed = json.loads(raw or b"{}")
+            except Exception:
+                parsed = {"error": raw.decode() if raw else ""}
+            return e.code, parsed
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, ui_pw, tv_pw))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        assert hit(root, "/api/tv", headers=tv_auth)[0] == 200
+        assert hit(root, "/api/tv/queue", headers=tv_auth)[0] == 200
+        assert hit(root, "/api/updates/status", headers=tv_auth)[0] == 200
+        code, denied = hit(root, "/api/settings", headers=tv_auth)
+        assert code == 403, (code, denied)
+        assert hit(root, "/", headers=tv_auth)[0] == 403
+        assert hit(root, "/api/status", headers=tv_auth)[0] == 403
+        assert hit(root, "/api/requests/pending", headers=tv_auth)[0] == 403
+        code, deleted = hit(root, "/api/tv/delete", "POST", tv_auth, {"kind": "movie", "tmdb": 1})
+        assert code == 403 and deleted.get("error") == "Delete from the dashboard.", deleted
+        assert hit(root, "/api/updates/certificate/check", "POST", tv_auth, {})[0] == 403
+        assert hit(root, "/api/tv/watchlist/status", headers=tv_auth)[0] == 200
+        code, feedback = hit(root, "/api/tv/feedback", "POST", tv_auth,
+                             {"viewer": "user-1", "kind": "movie", "id": 1, "action": "more"})
+        assert code == 403 and "verified profile" in str(feedback.get("error", "")), feedback
+        assert hit(root, "/api/settings", headers=ui_auth)[0] == 200
+        assert hit(root, "/", headers=ui_auth)[0] == 200
+        code, ui_delete = hit(root, "/api/tv/delete", "POST",
+                              {**ui_auth, "Content-Type": "application/json"},
+                              {"kind": "movie", "tmdb": 1, "title": "Nope"})
+        assert code != 403, ui_delete
+        assert hit(root, "/api/tv")[0] == 401
+    finally:
+        srv.shutdown()
+
+    leg = ThreadingHTTPServer(("127.0.0.1", 0), app.make_legacy_handler(s.updater, ui_pw, tv_pw))
+    threading.Thread(target=leg.serve_forever, daemon=True).start()
+    lroot = f"http://127.0.0.1:{leg.server_port}"
+    try:
+        assert hit(lroot, "/api/status", headers=tv_auth)[0] == 200
+        assert hit(lroot, "/api/status", headers=ui_auth)[0] == 200
+        assert hit(lroot, "/health")[0] == 200
+        assert hit(lroot, "/api/status")[0] == 401
+    finally:
+        leg.shutdown()
+
+    class UsersMe(app.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            tok = (self.headers.get("X-Emby-Token") or "").strip()
+            if self.path.split("?", 1)[0] != "/Users/Me" or tok != "tok-tv-ada":
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = json.dumps({"Id": "user-ada", "ServerId": "srv-home", "Name": "Ada",
+                               "Policy": {"IsDisabled": False, "EnableMediaPlayback": True,
+                                          "EnableAllFolders": True, "MaxParentalRating": None,
+                                          "BlockedTags": [], "AllowedTags": [],
+                                          "BlockUnratedItems": [], "BlockedMediaFolders": []}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    jf = ThreadingHTTPServer(("127.0.0.1", 0), UsersMe)
+    threading.Thread(target=jf.serve_forever, daemon=True).start()
+    prev_jf = os.environ.get("JELLYFIN_URL")
+    prev_plex = s.settings.all().get("plex_token")
+    os.environ["JELLYFIN_URL"] = f"http://127.0.0.1:{jf.server_port}"
+    s.settings.update({"plex_token": ""})
+    gate = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, ui_pw, tv_pw))
+    threading.Thread(target=gate.serve_forever, daemon=True).start()
+    groot = f"http://127.0.0.1:{gate.server_port}"
+    try:
+        code, refused = hit(groot, "/api/tv/request", "POST", tv_auth, {"kind": "movie", "tmdb": 27205})
+        assert code == 403 and "Jellyfin profile" in str(refused.get("error", "")), refused
+        code, refused_auto = hit(groot, "/api/tv/auto-fetch", "POST", tv_auth, {"tmdb": 27205, "triggerId": "tv-gate"})
+        assert code == 403, refused_auto
+        code, ui_ok = hit(groot, "/api/tv/request", "POST",
+                          {**ui_auth, "Content-Type": "application/json"},
+                          {"kind": "movie", "tmdb": 27205})
+        assert code != 403, ui_ok
+        code, token_ok = hit(groot, "/api/tv/request", "POST",
+                             {**tv_auth, "X-Emby-Token": "tok-tv-ada"},
+                             {"kind": "movie", "tmdb": 27205})
+        assert code != 403, token_ok
+        s.settings.update({"plex_token": "plex-token"})
+        code, plex_ok = hit(groot, "/api/tv/request", "POST", tv_auth, {"kind": "movie", "tmdb": 27205})
+        assert code != 403, plex_ok
+    finally:
+        gate.shutdown()
+        jf.shutdown()
+        s.settings.update({"plex_token": prev_plex or ""})
+        if prev_jf is None:
+            os.environ.pop("JELLYFIN_URL", None)
+        else:
+            os.environ["JELLYFIN_URL"] = prev_jf
+
+    saved_installer = os.environ.get("INSTALLER_PORT")
+    try:
+        os.environ.pop("INSTALLER_PORT", None)
+        assert app.installer_port() == 0
+        os.environ["INSTALLER_PORT"] = "8790"
+        assert app.installer_port() == 8790
+        os.environ["INSTALLER_PORT"] = "nope"
+        assert app.installer_port() == 0
+    finally:
+        if saved_installer is None:
+            os.environ.pop("INSTALLER_PORT", None)
+        else:
+            os.environ["INSTALLER_PORT"] = saved_installer
+
+    try:
+        app.require_http_password("", "")
+        raise AssertionError("missing password must refuse to start")
+    except SystemExit as e:
+        assert "UI_PASSWORD" in str(e) and "PASSWORD" in str(e)
+        assert ui_pw not in str(e) and tv_pw not in str(e)
+    try:
+        app.require_http_password("same-secret", "same-secret")
+        raise AssertionError("matching TV_PASSWORD must refuse to start")
+    except SystemExit as e:
+        assert "TV_PASSWORD" in str(e)
+        assert "same-secret" not in str(e)
+    assert app.require_http_password("ui-secret", "tv-secret") == ("ui-secret", "tv-secret")
+    assert app.require_http_password("ui-secret", "") == ("ui-secret", "")
+
+    with patch.dict(os.environ, {"UI_PASSWORD": "", "PASSWORD": ""}, clear=False):
+        assert app.ui_password() == ""
+    print("TV login and required password tests OK")
+
+
+tv_login_and_password_tests()
+
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")
