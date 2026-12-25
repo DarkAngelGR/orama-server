@@ -130,7 +130,7 @@ def _reserve(syncer, profile, item, status, now, day_limit, week_limit):
 _ACTIVE = ("pending", "approved", "sent", "sending", "approving")
 
 
-def reserve_auto(syncer, profile, item, trigger):
+def reserve_auto(syncer, profile, item, trigger, status="sending"):
     """Take one quota slot for this Jellyfin auto-fetch trigger, or reuse it."""
     settings = _settings(syncer)
     now = _now()
@@ -152,7 +152,7 @@ def reserve_auto(syncer, profile, item, trigger):
                 if same:
                     return row[0]
                 raise RequestError(409, "This auto-fetch trigger is already in use")
-        req_id = _reserve_locked(syncer, profile, item, "sending", now, day_limit, week_limit)
+        req_id = _reserve_locked(syncer, profile, item, status, now, day_limit, week_limit)
         syncer.state.db.execute(
             "INSERT OR REPLACE INTO auto_fetch_quota (trigger, profile, req_id) VALUES (?,?,?)",
             (trigger, profile["id"], req_id),
@@ -165,11 +165,12 @@ def finish_auto(syncer, req_id, ok):
     if not req_id:
         return
     with syncer.state.lock, syncer.state.db:
-        syncer.state.db.execute(
+        changed = syncer.state.db.execute(
             "UPDATE request_queue SET status=? WHERE id=? AND status='sending'",
             ("sent" if ok else "failed", req_id),
-        )
-        if not ok:
+        ).rowcount
+        # A late failure must not forget a reservation an identical request already completed.
+        if changed and not ok:
             syncer.state.db.execute("DELETE FROM auto_fetch_quota WHERE req_id=?", (req_id,))
 
 

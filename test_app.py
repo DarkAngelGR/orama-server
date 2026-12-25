@@ -4254,6 +4254,10 @@ def native_watchlist_tests():
         leftover = s.state.db.execute("SELECT req_id FROM auto_fetch_quota WHERE trigger=?", ("other-trig",)).fetchone()
         assert leftover and leftover[0] == other, leftover
         approvals.finish_auto(s, other, True)
+        approvals.finish_auto(s, other, False)  # late failure of an identical request
+        assert approvals.reserve_auto(s, ada, heat, "other-trig") == other
+        held = approvals.reserve_auto(s, bea, dune, "pending-trig", "pending")
+        assert approvals.reserve_auto(s, bea, dune, "pending-trig", "pending") == held
         s.settings.update({"request_limit_day": 0})
 
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.

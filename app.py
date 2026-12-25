@@ -6324,12 +6324,17 @@ def make_handler(syncer, ui_password, tv_password=""):
                 if token and not status_only:
                     profile = self._watchlist_profile()
                     item = {"kind": "movie", "ext_id": tid, "title": "", "tmdb": tid}
+                    # A retry gets its recorded result, even while Radarr is down.
+                    recorded = syncer.tv_auto_status(tid, trigger)
+                    if recorded["status"] != "not-recorded":
+                        return self._send(200, recorded)
                     blocked = syncer.tv_auto_precheck(tid)
                     if blocked:
                         return self._send(200, blocked)
                     settings = approvals._settings(syncer)
                     if settings.get("request_approval") and not profile.get("admin"):
-                        return self._send(200, approvals.submit(syncer, profile, item, profile.get("name") or ""))
+                        req_id = approvals.reserve_auto(syncer, profile, item, trigger, "pending")
+                        return self._send(200, {"ok": True, "status": "pending", "id": req_id, "title": ""})
                     reserved = approvals.reserve_auto(syncer, profile, item, trigger)
                 fn = syncer.tv_auto_status if status_only else syncer.tv_auto_fetch
                 result = fn(tid, trigger)
