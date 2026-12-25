@@ -205,8 +205,10 @@ in the existing Search screen (e.g. "dark psychological mystery with twists").
 - Run offline tests with:
   python -m unittest discover -s recommendations -p 'test_*.py' -v
   python test_app.py
-- Stored feedback and history signals remain local. Hermes ranking sends
-  favourite titles and candidate metadata to the local Hermes endpoint.
+- Votes and the stored history stay local. For each ranking, Hermes gets your
+  favourite titles, the search text and mood, and the candidates' details.
+  Hermes listens on this machine but forwards them to its model provider
+  (Codex, at OpenAI), so they do leave your network.
   Plex profile verification contacts plex.tv, and optional wider candidate
   discovery contacts TMDB.
 

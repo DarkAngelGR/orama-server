@@ -426,6 +426,10 @@ class HermesRankingTests(unittest.TestCase):
             self.assertNotIn("less", sent[0])
             self.assertIn(7, [i["tmdb"] for i in engine.rank(films)["items"][:2]])
             self.assertEqual(engine.rank(films, mood="short")["items"][0]["tmdb"], 7)
+            picks.pop()                                           # Hermes leaves the standalone film out
+            engine.rank(films, query="space")
+            wait_for_hermes(engine)
+            self.assertIn(7, [i["tmdb"] for i in engine.rank(films, query="space")["items"][:2]])
 
     def test_missing_hermes_config_never_calls_out(self):
         with tempfile.TemporaryDirectory() as temp, \

@@ -512,11 +512,18 @@ class Recommender:
         by_id = {pick["id"]: (place, pick) for place, pick in enumerate(picks)
                  if isinstance(pick, dict) and isinstance(pick.get("id"), str)}
         boosted, top_score = [], max(row[0] for row in scored)
+        # Lift only Hermes's first pick from each franchise; the rest keep their metadata score.
+        lifted, families = set(), set()
+        for _, _, item in sorted(scored, key=lambda row: by_id.get(candidate_id(row[2]), (len(picks),))[0]):
+            family = collection_key(item)
+            if candidate_id(item) in by_id and family not in families:
+                lifted.add(candidate_id(item))
+                families.update([family] if family else [])
         for score, index, item in scored:
             hit = by_id.get(candidate_id(item))
             # The viewer's own rules beat Hermes: no lift for "less like this" or too long for "short".
             not_short = mood == "short" and not (item.get("kind") == "movie" and 0 < number(item.get("runtime")) <= 110)
-            if hit and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not not_short:
+            if candidate_id(item) in lifted and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not not_short:
                 place, pick = hit
                 # All picks sit in a .8 band above metadata, narrower than the .9 franchise penalty.
                 score = top_score + .8 * (len(picks) - place) / len(picks)
