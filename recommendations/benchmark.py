@@ -2,7 +2,7 @@
 """Deterministic metadata-only benchmark; run directly on the UN1250.
 
 This measures ranking overhead with 120 candidate records and 30 watched
-favorites, not the initial CPU cost of generating Qwen3 embeddings.
+favorites. Hermes is not contacted.
 """
 import statistics
 import tempfile
@@ -29,20 +29,16 @@ def main():
             for i in range(120)
         ]
         elapsed = []
-        engine.embed_lock.acquire()  # no warm-up Ollama HTTP calls during this benchmark
-        try:
-            for _ in range(20):
-                started = time.perf_counter()
-                output = engine.rank(candidates, diversity=65,
-                                     mood="mind_bending", query="time travel science fiction mystery")
-                elapsed.append((time.perf_counter() - started) * 1000)
-                assert len(output["items"]) == 120
-        finally:
-            engine.embed_lock.release()
+        for _ in range(20):
+            started = time.perf_counter()
+            output = engine.rank(candidates, diversity=65,
+                                 mood="mind_bending", query="time travel science fiction mystery")
+            elapsed.append((time.perf_counter() - started) * 1000)
+            assert len(output["items"]) == 120
         print("Metadata-only ranking, 120 candidates / 30 favorites / 20 iterations")
         print("median: %.1f ms" % statistics.median(elapsed))
         print("p95: %.1f ms" % sorted(elapsed)[18])
-        print("Note: this does not measure Ollama first embedding/indexing cost.")
+        print("Note: this does not measure Hermes ranking latency.")
 
 
 if __name__ == "__main__":

@@ -5,17 +5,17 @@
 The paired Orama draft PR includes **AI picks** on the existing Search screen
 (for descriptions of at least 3 words), selectable mood presets in Settings,
 franchise-diversified recommendations, and an **AI quality report**. The backend
-uses *local embeddings + text/genre ranking*, not a conversational chatbot.
-It can interpret descriptions loosely; it is not guaranteed to understand
-negation, all plot details or every possible genre.
+uses *metadata ranking*, then a background Hermes ranking call for the next
+identical request. It can interpret descriptions loosely; it is not guaranteed
+to understand negation, all plot details or every possible genre.
 
 The dashboard counts tiles **served**, title pages opened, and confirmed
 requests; it does not claim that every served tile was seen or that an
 individual later completed a recommendation. Counters are anonymized,
 aggregated by UTC day and row type, retained for 90 days; the report covers
 the last 30 days. Natural-language search text is **never logged as an event**.
-A new `recommendations/benchmark.py` allows measuring cold-cache metadata
-ranking on the actual UN1250 (no cloud or external model required).
+`recommendations/benchmark.py` measures metadata ranking on the actual UN1250.
+Hermes is not contacted by that script.
 
 ### Required profile authentication and transport
 
@@ -65,10 +65,12 @@ history and metadata only. No video files are transferred or analyzed.
 - Jellyfin: requires Played=true or an explicit >=90% progress indicator before
   PlayCount contributes to preference strength. A play count by itself is not completion.
 - Immediate genre/plot/title ranking after history synchronization.
-- Background Ollama Qwen3 embedding cache in SQLite. The first semantic
-  indexing pass takes longer on CPU; ranking does not block on embeddings.
-- Offline Ollama still allows a metadata-based ranking; offline AI service
-  results in watchlist-sync's unchanged Radarr/TMDB Discover results.
+- Optional background Hermes ranking. The first request for a given input
+  returns metadata order at once; the next identical request can use Hermes's
+  order. Answers are cached in SQLite for 24 hours.
+- If Hermes is unset, unreachable or over the hourly call cap, metadata
+  ranking still works. An offline AI service results in watchlist-sync's
+  unchanged Radarr/TMDB Discover results.
 - Feedback choices (more/less/hide/clear) are stored in local SQLite; the UI
   shows a short reason for suggested matches and controls exploration 0-100%.
 - Hidden Gems uses well-rated non-trending candidates; when a TMDB API key is
@@ -84,8 +86,11 @@ cp .env.example .env
 openssl rand -hex 32
 ~~~
 
-Put the generated secret in the API_KEY field of .env. Set AI_BIND_IP to
+Put the generated secret in the API_KEY field of .env. Set BIND_IP to
 the Minisforum's fixed LAN IP, not 0.0.0.0. Select a data source.
+To use Hermes, set HERMES_URL to the local OpenAI-compatible base URL
+(including `/v1`) and HERMES_API_KEY to the Orama Hermes key. Leave both
+empty for metadata ranking only.
 
 ### Plex source
 
@@ -117,18 +122,17 @@ JELLYFIN_USER_ID to the one user's UUID.
 
 ~~~bash
 docker compose up -d --build
-docker compose exec ollama ollama pull qwen3-embedding:0.6b
 docker compose logs --tail=80 recommender
 curl http://MINISFORUM_IP:8788/health
 ~~~
 
 The health JSON should eventually report ok true and history_items > 0.
 An initial refresh may take some time. Review logs if it reports an error.
-This version needs ONLY the embedding model, not the optional 4B chat model.
+The Compose service uses host networking so it can reach Hermes on
+127.0.0.1. BIND_IP controls which address the ranking service itself listens on.
 
-Only port 8788 is published on the Minisforum's LAN IP. Ollama is not
-exposed to the host network. Allow TCP 8788 only from your NAS in the
-Minisforum's firewall; never forward that port from the internet.
+Allow TCP 8788 only from your NAS in the Minisforum's firewall; never
+forward that port from the internet.
 
 ## 2. Configure watchlist-sync on your NAS
 
@@ -171,7 +175,8 @@ curl -fsS -H "Authorization: Bearer YOUR_SECRET" \
 ~~~
 
 A personalized true result means the configured viewer's history has been
-loaded. Embedding caches improve results as they populate asynchronously.
+loaded. The first rank for a given input uses metadata order; a later
+identical request can return the cached Hermes order.
 
 Install the companion Orama PR on a staging TV (its changes are not in main).
 The Orama feature-branch client passes its active, verified profile UUID,
@@ -193,16 +198,17 @@ in the existing Search screen (e.g. "dark psychological mystery with twists").
 
 - Revert the NAS variables RECOMMENDER_URL, RECOMMENDER_API_KEY and RECOMMENDER_PROFILE_UUID
   and restart watchlist-sync to restore the original Radarr/TMDB discovery.
-- If Ollama cannot respond, genre/title similarity still works. Use
-  docker compose logs -f recommender to inspect embedding failures.
+- If Hermes cannot respond, genre/title similarity still works. Use
+  docker compose logs -f recommender to inspect ranking failures.
 - If history_items is zero, verify source URL, chosen account ID, credentials
   and NAS connectivity. One AI instance only reads one selected user.
 - Run offline tests with:
   python -m unittest discover -s recommendations -p 'test_*.py' -v
   python test_app.py
-- All embedding inference and stored feedback/history signals remain local.
+- Stored feedback and history signals remain local. Hermes ranking sends
+  favourite titles and candidate metadata to the local Hermes endpoint.
   Plex profile verification contacts plex.tv, and optional wider candidate
-  discovery contacts TMDB; there is no cloud LLM integration.
+  discovery contacts TMDB.
 
 ## Performance check on your UN1250
 
@@ -212,10 +218,9 @@ Run a synthetic 120-candidate / 30-favorite benchmark after cloning:
 python3 benchmark.py  # from the recommendations/ directory
 ~~~
 
-Report median and p95 values, plus actual Docker CPU/RAM usage during the first
-Ollama indexing pass. The script exercises metadata ranking only and does not
-pretend to measure hardware-dependent Qwen3 embedding warm-up. On the TV, the
-normal Plex/Jellyfin Search is not blocked by the AI result row.
+Report median and p95 values. The script exercises metadata ranking only and
+does not measure Hermes latency. On the TV, the normal Plex/Jellyfin Search
+is not blocked by the AI result row.
 
 ## Multiple profiles (optional)
 
