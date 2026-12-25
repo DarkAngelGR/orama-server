@@ -4134,6 +4134,20 @@ def native_watchlist_tests():
         assert code != 403, plex_request
         code, plex_delete, _ = wl("/api/tv/delete", {"kind": "movie", "tmdb": 27205})
         assert code != 403, plex_delete
+        s.settings.update({"request_approval": True, "request_limit_day": 0})
+        s.cfg = app.Config(s.settings.all())
+        try:
+            code, pending_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 27205, "triggerId": "ada-auto"},
+                                       token="tok-ada-secret")
+            assert code == 200 and pending_auto.get("status") == "pending", pending_auto
+            s.settings.update({"request_approval": False, "request_limit_day": 1})
+            s.cfg = app.Config(s.settings.all())
+            code, limited_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 155, "triggerId": "ada-auto-2"},
+                                       token="tok-ada-secret")
+            assert code == 429, (code, limited_auto)
+        finally:
+            s.settings.update({"request_approval": False, "request_limit_day": 0})
+            s.cfg = app.Config(s.settings.all())
 
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
         prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
@@ -5890,6 +5904,8 @@ def security_hardening_tests():
     assert raw("/api/sync", "POST", {"Origin": "null"})[0] == 403
     assert raw("/api/sync", "POST", {"Origin": "null", "Content-Type": "text/plain"})[0] == 403
     assert raw("/api/tv/sync", "POST", {"Origin": "null", "Content-Type": "application/json"})[0] == 202
+    assert raw("/api/updates/check", "POST", {"Origin": "null"})[0] == 403
+    assert "Access-Control-Allow-Origin" not in raw("/api/tvfoo", headers={"Origin": "null"})[1]
     assert raw("/api/sync", "POST", {"Content-Type": "application/json"})[0] == 202
     host = urllib.parse.urlparse(base).netloc
     assert raw("/api/sync", "POST", {"Origin": "http://" + host, "Host": host,
@@ -5921,6 +5937,14 @@ def security_hardening_tests():
         assert e.code == 400
     saved_url = s.settings.all()["sonarr_url"]
     saved_key = s.settings.all()["sonarr_api_key"]
+    s.settings.update({"ntfy_url": "https://ntfy.example/house", "ntfy_token": "tk_saved"})
+    try:
+        call("/api/settings", {"ntfy_url": "https://evil.example/topic", "ntfy_token": ""})
+        raise AssertionError("saving a new ntfy URL with a blank token must fail")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    assert s.settings.all()["ntfy_url"] == "https://ntfy.example/house"
+    assert s.settings.all()["ntfy_token"] == "tk_saved"
     try:
         call("/api/settings", {"sonarr_url": "http://evil.example:8989", "sonarr_api_key": ""})
         raise AssertionError("saving a new URL with a blank key must fail")
@@ -5981,6 +6005,12 @@ def security_hardening_tests():
         assert last == 429, last
         good = {"Authorization": "Basic " + b64.b64encode(b"tv:throttle-pw").decode()}
         assert raw("/api/status", headers=good, server=auth_base)[0] == 200
+        app._auth_fails.clear()
+        last_h = None
+        for _ in range(8):
+            last, last_h = raw("/api/tv", headers={"Origin": "null"}, server=auth_base)
+        assert last == 429, last
+        assert last_h.get("Access-Control-Allow-Origin") == "null", last_h
     finally:
         srv_auth.shutdown()
         app.AUTH_FAIL_LIMIT = 10_000
@@ -6189,6 +6219,8 @@ def tv_login_and_password_tests():
         s.settings.update({"plex_token": "plex-token"})
         code, plex_ok = hit(groot, "/api/tv/request", "POST", tv_auth, {"kind": "movie", "tmdb": 27205})
         assert code != 403, plex_ok
+        code, plex_auto = hit(groot, "/api/tv/auto-fetch", "POST", tv_auth, {"tmdb": 27205, "triggerId": "plex-both"})
+        assert code != 403, plex_auto
     finally:
         gate.shutdown()
         jf.shutdown()
@@ -6233,6 +6265,84 @@ def tv_login_and_password_tests():
 
 
 tv_login_and_password_tests()
+
+
+def review_fix_tests():
+    import base64 as b64
+    from unittest.mock import patch
+
+    import http.client
+    ui_pw = "ui-secret"
+    auth = "Basic " + b64.b64encode(("tv:" + ui_pw).encode()).decode()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, ui_pw))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("POST", "/api/updates/check", body=b"",
+                     headers={"Authorization": auth, "Origin": "null"})
+        res = conn.getresponse()
+        assert res.status == 200, res.status
+        res.read()
+        conn.close()
+        conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+        conn.request("POST", "/api/updates/check", body=b"", headers={"Origin": "null"})
+        res = conn.getresponse()
+        assert res.status == 403, res.status
+        res.read()
+        conn.close()
+        leg = ThreadingHTTPServer(("127.0.0.1", 0), app.make_legacy_handler(s.updater, ui_pw))
+        threading.Thread(target=leg.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", leg.server_port, timeout=5)
+            conn.request("POST", "/api/check", body=b"",
+                         headers={"Authorization": auth, "Origin": "file://"})
+            res = conn.getresponse()
+            assert res.status == 200, res.status
+            res.read()
+            conn.close()
+        finally:
+            leg.shutdown()
+    finally:
+        srv.shutdown()
+
+    seen = {}
+
+    def get(url, headers=None, timeout=None, **kw):
+        seen["allow_redirects"] = kw.get("allow_redirects")
+        seen["url"] = url
+        class R:
+            status_code = 200
+            def raise_for_status(self):
+                return None
+            def json(self):
+                return {"uuid": "viewer-1", "Id": "viewer-1"}
+        return R()
+
+    with patch.dict(os.environ, {"RECOMMENDER_AUTH_PROVIDER": "plex"}, clear=False):
+        with patch("app.requests.get", get):
+            assert s._ai_verified("viewer-1", "plex-token-1") is True
+            assert seen.get("allow_redirects") is False
+
+    posted = {}
+
+    def post(url, json=None, headers=None, timeout=None, **kw):
+        posted["allow_redirects"] = kw.get("allow_redirects")
+        posted["headers"] = headers
+        class R:
+            status_code = 200
+        return R()
+
+    with patch("app.requests.post", post):
+        app.post_ntfy("https://ntfy.example/house", "tk_secret", "Hi", "Body", "")
+    assert posted.get("allow_redirects") is False
+    assert posted["headers"]["Authorization"] == "Bearer tk_secret"
+
+    s.settings.update({"request_approval": True, "request_limit_day": 1, "auto_fetch": True})
+    s.cfg = app.Config(s.settings.all())
+    print("review fix tests OK")
+
+
+review_fix_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

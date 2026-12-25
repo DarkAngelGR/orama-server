@@ -99,6 +99,10 @@ def note_auth_failure(ip):
         times = [t for t in _auth_fails.get(ip, []) if now - t < AUTH_FAIL_WINDOW]
         times.append(now)
         _auth_fails[ip] = times
+        if len(_auth_fails) > 4096:
+            stale = [k for k, v in _auth_fails.items() if not v or now - v[-1] >= AUTH_FAIL_WINDOW]
+            for k in stale:
+                _auth_fails.pop(k, None)
 
 
 def auth_failures_exceeded(ip):

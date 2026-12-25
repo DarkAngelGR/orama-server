@@ -506,6 +506,16 @@ class HardeningTests(unittest.TestCase):
                 ai.AUTH_FAIL_LIMIT = 8
                 ai._auth_fails.clear()
 
+    def test_auth_fail_map_prunes_stale_addresses(self):
+        ai._auth_fails.clear()
+        now = __import__("time").time()
+        for i in range(4097):
+            ai._auth_fails["10.0.0.%s" % i] = [now - ai.AUTH_FAIL_WINDOW - 1]
+        ai.note_auth_failure("192.168.1.9")
+        self.assertLessEqual(len(ai._auth_fails), 2)
+        self.assertIn("192.168.1.9", ai._auth_fails)
+        ai._auth_fails.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

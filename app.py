@@ -284,6 +284,13 @@ class Settings:
             new_key = changes.get(key_key)
             if new_url and new_url != old_url and new_key in (None, ""):
                 raise ValueError("Enter the API key again after changing the URL")
+        if "ntfy_url" in changes:
+            new_url = _norm_service_url(changes.get("ntfy_url"))
+            old_url = _norm_service_url(current.get("ntfy_url"))
+            new_token = changes.get("ntfy_token")
+            if (new_url and new_url != old_url and new_token in (None, "")
+                    and current.get("ntfy_token")):
+                raise ValueError("Enter the ntfy token again after changing the URL")
         for k in URL_FIELDS:
             if k in changes and url_embeds_credentials(changes.get(k)):
                 raise ValueError("URLs must not include a username or password")
@@ -3221,7 +3228,7 @@ class Syncer:
                     "https://plex.tv/api/v2/user",
                     headers={"X-Plex-Token": token, "Accept": "application/json",
                              "X-Plex-Product": "Orama", "X-Plex-Client-Identifier": self.client_id},
-                    timeout=(2, 4))
+                    timeout=(2, 4), allow_redirects=False)
                 response.raise_for_status()
                 data = response.json()
                 observed = data.get("uuid") or (data.get("user") or {}).get("uuid")
@@ -3230,7 +3237,8 @@ class Syncer:
                 if not base.startswith(("http://", "https://")):
                     return False
                 response = requests.get(base + "/Users/Me",
-                                        headers={"X-Emby-Token": token}, timeout=(2, 4))
+                                        headers={"X-Emby-Token": token}, timeout=(2, 4),
+                                        allow_redirects=False)
                 response.raise_for_status()
                 observed = response.json().get("Id")
             if not isinstance(observed, str) or not hmac.compare_digest(observed.lower(), viewer.lower()):
@@ -4055,6 +4063,10 @@ class Syncer:
         if channel == "ntfy":
             job["ntfy_url"] = str(body.get("ntfy_url") or cfg.ntfy_url).strip()[:500]
             token = str(body.get("ntfy_token") or "").strip()
+            new_url = _norm_service_url(job["ntfy_url"])
+            old_url = _norm_service_url(cfg.ntfy_url)
+            if new_url and new_url != old_url and not token and cfg.ntfy_token:
+                return "Enter the ntfy token again after changing the URL"
             job["ntfy_token"] = (token or cfg.ntfy_token or "")[:200]
             if not job["ntfy_url"]:
                 return "ntfy URL is required"
@@ -4225,7 +4237,7 @@ def post_ntfy(url, token, title, message, poster):
         payload["attach"] = poster
         payload["icon"] = poster
     headers = {"Authorization": "Bearer " + token} if token else {}
-    return requests.post(base, json=payload, headers=headers, timeout=10)
+    return requests.post(base, json=payload, headers=headers, timeout=10, allow_redirects=False)
 
 
 def post_discord(url, title, message, poster):
@@ -4369,7 +4381,7 @@ def tv_web_origin(origin):
     return urlparse(origin).scheme == "file"
 
 
-def command_origin_allowed(origin, host_header, content_type="", method="POST"):
+def command_origin_allowed(origin, host_header, content_type="", method="POST", authorization=""):
     """Mutations: this page, curl/scripts, or the TV app. Not another website."""
     if not origin:
         return True
@@ -4377,7 +4389,11 @@ def command_origin_allowed(origin, host_header, content_type="", method="POST"):
         if method == "OPTIONS":
             return True
         ctype = (content_type or "").split(";", 1)[0].strip().lower()
-        return ctype == "application/json"
+        if ctype == "application/json":
+            return True
+        # Already-installed TVs POST /api/updates/check with no body and no
+        # Content-Type. Allow that from Origin null/file:// only with Authorization.
+        return not ctype and bool(authorization)
     return origin_matches_host(origin, host_header)
 
 
@@ -5050,7 +5066,7 @@ def make_handler(syncer, ui_password, tv_password=""):
         def _cross(self):
             # The TV app calls /api/tv and the updater. Both are cross-origin.
             p = self._clean_path()
-            return p.startswith("/api/tv") or p.startswith("/api/updates")
+            return p == "/api/tv" or p.startswith("/api/tv/") or p == "/api/updates" or p.startswith("/api/updates/")
 
         def _cors(self):
             # Only the TV endpoints are cross-origin: a TV app's page isn't served
@@ -5110,7 +5126,8 @@ def make_handler(syncer, ui_password, tv_password=""):
                 return False
             if command and not command_origin_allowed(
                     self.headers.get("Origin"), self.headers.get("Host"),
-                    self.headers.get("Content-Type"), self.command):
+                    self.headers.get("Content-Type"), self.command,
+                    self.headers.get("Authorization")):
                 self._send(403, {"error": "Request from another website refused"})
                 return False
             return True
@@ -5145,6 +5162,7 @@ def make_handler(syncer, ui_password, tv_password=""):
                 self.send_response(429)
                 self.send_header("Content-Length", "0")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                self._cors()
                 self.end_headers()
                 return False
             self.send_response(401)
@@ -6272,9 +6290,33 @@ def make_handler(syncer, ui_password, tv_password=""):
             if (type(tid) is not int or not 0 < tid <= 2147483647 or not isinstance(trigger, str)
                     or not re.fullmatch(r"[A-Za-z0-9:_-]{1,150}", trigger)):
                 return self._send(400, {"error": "A TMDB movie ID and a valid trigger ID are required"})
+            token = watchlist.token_from_headers(self.headers)
+            profile = None
+            item = None
+            if token and not status_only:
+                try:
+                    profile = self._watchlist_profile()
+                    item = {"kind": "movie", "ext_id": tid, "title": "", "tmdb": tid}
+                    settings = approvals._settings(syncer)
+                    if settings.get("request_approval") and not profile.get("admin"):
+                        return self._send(200, approvals.submit(syncer, profile, item, profile.get("name") or ""))
+                    approvals.check_limit(syncer.state, profile["id"],
+                                          settings.get("request_limit_day", 0),
+                                          settings.get("request_limit_week", 0))
+                except approvals.RequestError as e:
+                    return self._send(e.status, {"error": e.message})
+                except watchlist.WatchlistError as e:
+                    return self._watchlist_fail(e)
             try:
                 fn = syncer.tv_auto_status if status_only else syncer.tv_auto_fetch
-                return self._send(200, fn(tid, trigger))
+                result = fn(tid, trigger)
+                if profile and item and isinstance(result, dict) and result.get("status") in (
+                        "added", "already-there", "pending", "searching"):
+                    now = approvals._now()
+                    approvals._reserve(syncer, profile, item, "sent", now, 0, 0)
+                return self._send(200, result)
+            except approvals.RequestError as e:
+                return self._send(e.status, {"error": e.message})
             except Exception as e:
                 return self._send(502, {"error": safe_err(e, syncer.all_secrets(), limit=150, prefix="Could not verify Radarr availability: ")})
 
@@ -6472,7 +6514,8 @@ def make_legacy_handler(updater, password, tv_password=""):
                 return False
             if command and not command_origin_allowed(
                     self.headers.get("Origin"), self.headers.get("Host"),
-                    self.headers.get("Content-Type"), self.command):
+                    self.headers.get("Content-Type"), self.command,
+                    self.headers.get("Authorization")):
                 self._send(403, {"error": "request from another website refused"})
                 return False
             return True

@@ -214,11 +214,14 @@ app: browse, status, request, search-again, watchlist and lists, household, AI, 
 updates. It cannot open the dashboard, read or change settings, approve requests, delete library
 files, or configure the certificate or installer. `TV_PASSWORD` must differ from `UI_PASSWORD`.
 Existing TVs keep working with `UI_PASSWORD` until you change the password on the TV.
+When both `JELLYFIN_URL` and a Plex token are set, a `TV_PASSWORD` request without a Jellyfin
+token is treated as a Plex TV. Jellyfin TVs must send the profile token so request limits and
+approval apply.
 
 | Variable | Default | |
 | --- | --- | --- |
 | `UI_PASSWORD` | (required) | Password for the page and the full API. `PASSWORD` works too. The server will not start without it. |
-| `TV_PASSWORD` | (none) | Optional limited TV login. Must differ from `UI_PASSWORD`. |
+| `TV_PASSWORD` | (none) | Optional limited TV login. Must differ from `UI_PASSWORD`. With both `JELLYFIN_URL` and a Plex token, a request without a Jellyfin token is accepted only as a Plex TV. |
 | `PORT` | `8789` | Web UI and API |
 | `TZ` | (container) | Time zone |
 | `SYNC_INTERVAL_MINUTES` | `15` | How often to read watchlists |
