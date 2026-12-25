@@ -329,6 +329,19 @@ def collection_key(item):
     return ""
 
 
+def sequel_stems(items):
+    return {collection_key(item)[7:] for item in items if collection_key(item).startswith("sequel:")}
+
+
+def family(item, stems):
+    """Franchise of a title, counting a base film as part of its sequels' family."""
+    own = collection_key(item)
+    if own:
+        return own
+    plain = str(item.get("title") or "").casefold().strip(" :")
+    return "sequel:" + plain if plain in stems else ""
+
+
 def query_match(item, query):
     query_terms = terms({"title": query})
     if not query_terms:
@@ -512,18 +525,25 @@ class Recommender:
         by_id = {pick["id"]: (place, pick) for place, pick in enumerate(picks)
                  if isinstance(pick, dict) and isinstance(pick.get("id"), str)}
         boosted, top_score = [], max(row[0] for row in scored)
-        # Lift only Hermes's first pick from each franchise; the rest keep their metadata score.
-        lifted, families = set(), set()
-        for _, _, item in sorted(scored, key=lambda row: by_id.get(candidate_id(row[2]), (len(picks),))[0]):
-            family = collection_key(item)
-            if candidate_id(item) in by_id and family not in families:
+        def allowed_lift(item):
+            # The viewer's own rules beat Hermes: no lift for "less like this" or, in "short", anything not short.
+            ident = candidate_id(item)
+            if ident not in by_id or labels.get(tuple(ident.split(":"))) == "less":
+                return False
+            return mood != "short" or (item.get("kind") == "movie" and 0 < number(item.get("runtime")) <= 110)
+
+        # Lift only the first eligible pick of each franchise; the rest keep their metadata score.
+        stems = sequel_stems([row[2] for row in scored])
+        lifted, seen = set(), set()
+        for item in sorted((row[2] for row in scored if allowed_lift(row[2])),
+                           key=lambda item: by_id[candidate_id(item)][0]):
+            group = family(item, stems)
+            if group not in seen:
                 lifted.add(candidate_id(item))
-                families.update([family] if family else [])
+                seen.update([group] if group else [])
         for score, index, item in scored:
             hit = by_id.get(candidate_id(item))
-            # The viewer's own rules beat Hermes: no lift for "less like this" or too long for "short".
-            not_short = mood == "short" and not (item.get("kind") == "movie" and 0 < number(item.get("runtime")) <= 110)
-            if candidate_id(item) in lifted and labels.get(tuple(candidate_id(item).split(":"))) != "less" and not not_short:
+            if candidate_id(item) in lifted:
                 place, pick = hit
                 # All picks sit in a .8 band above metadata, narrower than the .9 franchise penalty.
                 score = top_score + .8 * (len(picks) - place) / len(picks)
@@ -667,25 +687,18 @@ class Recommender:
         # win, with conservative title-sequel parsing only as a fallback.
         remaining, picked = list(scored), []
         max_sim = {i: 0. for _, i, _ in remaining}
-        sequel_stems = {collection_key(row[2])[7:] for row in remaining
-                        if collection_key(row[2]).startswith("sequel:")}
+        stems = sequel_stems([row[2] for row in scored])
         chosen_family = Counter()
         while remaining:
-            def family(row):
-                own = collection_key(row[2])
-                if own:
-                    return own
-                plain = str(row[2].get("title") or "").casefold().strip(" :")
-                return "sequel:" + plain if plain in sequel_stems else ""
             def utility(row):
-                group = family(row)
+                group = family(row[2], stems)
                 # Discourage repeats within the first 12, not an absolute ban.
                 franchise_penalty = .9 if group and chosen_family[group] and len(picked) < 12 else .25 if group and chosen_family[group] else 0.
                 return (row[0] - (diversity / 100.) * .42 * max_sim[row[1]] - franchise_penalty, -row[1])
             best = max(remaining, key=utility)
             remaining.remove(best)
             picked.append(best)
-            group = family(best)
+            group = family(best[2], stems)
             if group:
                 chosen_family[group] += 1
             if diversity:
