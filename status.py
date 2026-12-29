@@ -265,7 +265,7 @@ def probe_targets(targets):
             for t, p in zip(targets, probes)]
 
 
-def first_up(urls):
+def first_up(urls, fallback=None):
     """Plex lists Docker bridge addresses as local too: take one as soon as it answers."""
     probes = [_start_probe(u) for u in urls]
     # Outlast a single probe: plex_address keeps an answer that comes after its own wait.
@@ -276,7 +276,7 @@ def first_up(urls):
             if result.get("up"):
                 return url
         if not running or time.monotonic() >= deadline:
-            return urls[0] if urls else None
+            return fallback or (urls[0] if urls else None)
         time.sleep(0.02)
 
 

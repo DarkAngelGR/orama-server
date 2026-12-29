@@ -3295,8 +3295,42 @@ def cleanup_tests():
                 {"uri": "https://relay.example", "local": False, "relay": True},
                 {"uri": "http://192.168.1.5:32400", "local": True, "relay": False},
             ]}]
-        with patch.object(app.Plex, "_get_json", resources):
+        with patch.object(app.Plex, "_get_json", resources), \
+             patch.object(app.status, "probe_http", lambda url: {"up": "192.168" in url, "latency_ms": 1}):
             assert plex.server_base() == "http://192.168.1.5:32400"
+        # Only a first address that does not answer is skipped, and never for an unverified one.
+        def bridged(self, url, **params):
+            return [{"provides": "server", "owned": True, "connections": [
+                {"uri": "https://172-19-0-1.x.plex.direct:32400", "local": True},
+                {"uri": "http://172.18.0.1:32400", "local": True},
+                {"uri": "https://192-168-1-5.x.plex.direct:32400", "local": True}]}]
+        for dead, want in (("172-19", "https://192-168-1-5.x.plex.direct:32400"),
+                           ("192-168", "https://172-19-0-1.x.plex.direct:32400")):
+            app.status.reset_cache()
+            with patch.object(app.Plex, "_get_json", bridged), \
+                 patch.object(app.status, "probe_http", lambda url: {"up": dead not in url, "latency_ms": 1}):
+                assert plex.server_base() == want
+        # Nothing answers: keep the first address and its normal request timeout.
+        app.status.reset_cache()
+        with patch.object(app.Plex, "_get_json", bridged), \
+             patch.object(app.status, "probe_http", lambda url: {"up": False, "latency_ms": None}):
+            assert plex.server_base() == "https://172-19-0-1.x.plex.direct:32400"
+
+        class Moved:
+            status_code = 302
+            def raise_for_status(self):
+                pass
+        sent = {}
+        def moved(session, method, url, **kw):
+            sent.update(kw)
+            return Moved()
+        with patch.object(app, "request", moved):
+            try:
+                plex._server_json("https://x", "/status/sessions")
+                raise AssertionError("a redirect must not be followed")
+            except RuntimeError:
+                pass
+        assert sent["allow_redirects"] is False
         seen = []
 
         def server_json(self, base, path, **params):
@@ -4427,7 +4461,7 @@ def native_watchlist_tests():
         assert "lists.py" in copied
         assert "avail.py" in copied
         assert "approvals.py" in copied
-        assert app.VERSION == "3.9.0"
+        assert app.VERSION == "3.9.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -5498,7 +5532,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.9.0"
+            assert app.VERSION == "3.9.1"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 

@@ -65,7 +65,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.9.0"
+VERSION = "3.9.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -1041,7 +1041,14 @@ class Plex:
 
     def server_base(self):
         """Local connection of the owned Plex Media Server, if the token can see one."""
-        return next(iter(self.server_bases()), None)
+        urls = self.server_bases()
+        # A Plex server can list Docker bridge addresses as local, so fall back when the first
+        # does not answer. Only to https: the certificate stops another server from answering,
+        # and cleanup deletes files on the strength of this history.
+        if len(urls) < 2 or status.probe_targets([{"name": "Plex", "url": urls[0]}])[0]["up"]:
+            return next(iter(urls), None)
+        secure = [u for u in urls[1:] if u.startswith("https://")]
+        return status.first_up(secure, fallback=urls[0])
 
     def server_bases(self):
         """Every address of the owned server, local ones first."""
@@ -1058,7 +1065,12 @@ class Plex:
         return [c["uri"].rstrip("/") for c in ordered]
 
     def _server_json(self, base, path, **params):
-        return self._get_json(base + path, **params)
+        # No redirects: they would carry X-Plex-Token elsewhere and feed cleanup another history.
+        r = request(self.s, "GET", base + path, params=params, allow_redirects=False)
+        r.raise_for_status()
+        if 300 <= r.status_code < 400:
+            raise RuntimeError("Plex server redirected the request")
+        return r.json()
 
     def _paged(self, base, path, **params):
         """Follow Plex container paging. Caps the read so a huge library cannot run forever."""
