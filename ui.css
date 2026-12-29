@@ -205,10 +205,31 @@ button:disabled { opacity: 0.5; cursor: default; transform: none; }
 
 form .row { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 8px 14px; align-items: center; margin-bottom: 10px; }
 label { color: var(--dim); font-size: 14px; }
-input[type=text], input[type=password], input[type=number], select {
+input[type=text], input[type=password], input[type=number], select, textarea {
   width: 100%; max-width: 100%; padding: 10px 12px; border-radius: 12px;
   border: 1px solid var(--line); background: var(--bg); color: var(--text);
 }
+textarea { min-height: 6.5rem; resize: vertical; font: inherit; }
+.status-board { margin: 0 0 28px; }
+.status-host {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px; margin-bottom: 12px;
+}
+.status-services {
+  list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 12px;
+}
+.status-card {
+  background: var(--raised); border: 1px solid var(--line); border-radius: 16px;
+  padding: 14px 16px; min-width: 0;
+}
+.status-card .name { font-weight: 700; overflow-wrap: anywhere; }
+.status-card .n { font: 800 28px/1.1 Manrope; letter-spacing: -0.03em; color: var(--gold); margin-top: 6px; }
+.status-card .state { margin-top: 6px; font-weight: 700; }
+.status-card.up .state { color: var(--ok); }
+.status-card.down .state { color: var(--danger); }
+.status-card .meter { display: block; width: 100%; height: 6px; margin-top: 10px; accent-color: var(--gold); }
 .checks { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .checks label { color: var(--text); display: flex; gap: 8px; align-items: center; }
 fieldset { background: var(--raised); border: 1px solid var(--line); border-radius: 16px; padding: 20px 20px 10px; margin: 0 0 16px; min-width: 0; }
@@ -267,6 +288,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   h1 { font-size: 32px; }
   form .row { grid-template-columns: 1fr; }
   .stat .n { font-size: 34px; }
+  .status-host { grid-template-columns: 1fr; }
   .wl-row { grid-template-columns: minmax(0, 1fr); }
   .disc-row { grid-template-columns: minmax(0, 1fr); }
   .hh-row { grid-template-columns: minmax(0, 1fr); }

@@ -342,10 +342,85 @@ async function loadUpdates() {
   try { paintUpdates(await api("/api/updates/status")); } catch (e) { $("#upMsg").textContent = e.message; }
 }
 
+function fmtBytes(n) {
+  if (n == null || n === "" || isNaN(n)) return "—";
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  n = Number(n);
+  while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  const digits = i === 0 ? 0 : (n < 10 ? 1 : 0);
+  return n.toFixed(digits) + " " + u[i];
+}
+
+function meter(pct) {
+  // A <progress> because the page's CSP blocks inline styles.
+  const n = Math.max(0, Math.min(100, Number(pct) || 0));
+  return `<progress class="meter" max="100" value="${n}" aria-hidden="true"></progress>`;
+}
+
+function renderDash(data) {
+  const host = $("#statusHost");
+  const list = $("#statusServices");
+  const msg = $("#statusMsg");
+  if (!host || !list || !msg) return;
+  if (!data || data.error) {
+    msg.textContent = (data && data.error) || "Status is unavailable.";
+    return;
+  }
+  msg.textContent = "";
+  const cpu = data.cpu || {};
+  const mem = data.memory || {};
+  const load = Array.isArray(cpu.load) ? cpu.load : null;
+  const memPct = mem.total ? Math.round((mem.used / mem.total) * 100) : null;
+  const disks = Array.isArray(data.disks) ? data.disks : [];
+  const diskCards = disks.map(d => {
+    if (d.error) {
+      return `<div class="status-card"><div class="name">${esc(d.path || "Disk")}</div>
+        <div class="state">Unavailable</div>
+        <div class="small muted">${esc(d.error)}</div></div>`;
+    }
+    const used = (d.total || 0) - (d.free || 0);
+    const pct = d.total ? Math.round((used / d.total) * 100) : 0;
+    return `<div class="status-card"><div class="name">${esc(d.path || "Disk")}</div>
+      <div class="n">${esc(fmtBytes(d.free))}</div>
+      <div class="small muted">free of ${esc(fmtBytes(d.total))}</div>
+      ${meter(pct)}</div>`;
+  }).join("");
+  host.innerHTML = `
+    <div class="status-card"><div class="name">CPU load</div>
+      <div class="n">${load ? esc(load[0]) : "—"}</div>
+      <div class="small muted">${load ? esc(load.join(" · ")) + " · 1 / 5 / 15 min" : esc(cpu.error || "Unavailable")}</div></div>
+    <div class="status-card"><div class="name">Memory used</div>
+      <div class="n">${mem.used == null ? "—" : esc(fmtBytes(mem.used))}</div>
+      <div class="small muted">${mem.total == null ? esc(mem.error || "Unavailable") : esc(fmtBytes(mem.used)) + " of " + esc(fmtBytes(mem.total))}</div>
+      ${memPct == null ? "" : meter(memPct)}</div>
+    ${diskCards || `<div class="status-card"><div class="name">Disk</div><div class="small muted">No disk path is configured.</div></div>`}`;
+  const services = Array.isArray(data.services) ? data.services : [];
+  list.innerHTML = services.map(s => {
+    const up = !!s.up;
+    const label = up ? "Up" : "Down";
+    const latency = up && s.latency_ms != null ? `${esc(s.latency_ms)} ms` : (up ? "Responding" : "No reply");
+    return `<li class="status-card ${up ? "up" : "down"}">
+      <div class="name">${esc(s.name)}</div>
+      <div class="state">${label}</div>
+      <div class="small muted">${latency}</div>
+    </li>`;
+  }).join("");
+}
+
 async function refresh() {
   try { renderStatus(await api("/api/status")); } catch (e) {}
   try { renderTvErrors(await api("/api/tv-errors")); } catch (e) {}
   try { renderCleanup(await api("/api/cleanup")); } catch (e) {}
+  loadDash();
+}
+
+let dashBusy = false;
+async function loadDash() {
+  if (dashBusy) return;
+  dashBusy = true;
+  try { renderDash(await api("/api/dash")); } catch (e) { renderDash({error: "Status is unavailable."}); }
+  dashBusy = false;
 }
 
 async function login() {

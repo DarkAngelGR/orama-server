@@ -11,6 +11,7 @@ import manage
 import lists
 import avail
 import approvals
+import status
 import ready
 
 def ui_source():
@@ -4426,7 +4427,7 @@ def native_watchlist_tests():
         assert "lists.py" in copied
         assert "avail.py" in copied
         assert "approvals.py" in copied
-        assert app.VERSION == "3.8.0"
+        assert app.VERSION == "3.9.0"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -5497,7 +5498,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.8.0"
+            assert app.VERSION == "3.9.0"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 
@@ -6352,6 +6353,7 @@ def tv_login_and_password_tests():
         assert code == 403, (code, denied)
         assert hit(root, "/", headers=tv_auth)[0] == 403
         assert hit(root, "/api/status", headers=tv_auth)[0] == 403
+        assert hit(root, "/api/dash", headers=tv_auth)[0] == 403
         assert hit(root, "/api/requests/pending", headers=tv_auth)[0] == 403
         code, deleted = hit(root, "/api/tv/delete", "POST", tv_auth, {"kind": "movie", "tmdb": 1})
         assert code == 403 and deleted.get("error") == "Delete from the dashboard.", deleted
@@ -6566,6 +6568,253 @@ def review_fix_tests():
 
 
 review_fix_tests()
+
+
+def status_card_tests():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unittest.mock import patch
+
+    status.reset_cache()
+    parsed = status.parse_extra_services("Prowlarr|http://192.168.1.64:9696\n\nSABnzbd|https://sab.local:8080/\n")
+    assert parsed == [
+        {"name": "Prowlarr", "url": "http://192.168.1.64:9696"},
+        {"name": "SABnzbd", "url": "https://sab.local:8080"},
+    ]
+    for bad in (
+        "Prowlarr http://x",
+        "Prowlarr|file:///etc/passwd",
+        "Prowlarr|ftp://host:21",
+        "Prowlarr|http://user:secret@host:9696",
+        "|http://host:1",
+        "Prowlarr|",
+        "Same|http://a:1\nSame|http://b:2",
+    ):
+        try:
+            status.parse_extra_services(bad)
+            raise AssertionError("invalid extra services must be rejected: " + bad)
+        except ValueError:
+            pass
+
+    hits = []
+
+    class Probe(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            hits.append(self.path)
+            if self.path.startswith("/redirect"):
+                self.send_response(302)
+                self.send_header("Location", "/secret-body")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path.startswith("/auth"):
+                body = b"api-key-should-not-leak"
+                self.send_response(401)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path.startswith("/slow"):
+                time.sleep(0.4)
+            body = b"internal-body"
+            self.send_response(500 if self.path.startswith("/err") else 200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    probe = ThreadingHTTPServer(("127.0.0.1", 0), Probe)
+    threading.Thread(target=probe.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{probe.server_port}"
+    try:
+        up401 = status.probe_http(root + "/auth")
+        assert up401["up"] is True and up401["latency_ms"] is not None
+        assert "api-key" not in json.dumps(up401) and "body" not in up401
+        up500 = status.probe_http(root + "/err")
+        assert up500["up"] is True
+        hits.clear()
+        redir = status.probe_http(root + "/redirect")
+        assert redir["up"] is True
+        assert hits == ["/redirect"], hits
+        down = status.probe_http("http://127.0.0.1:1/")
+        assert down == {"up": False, "latency_ms": None}
+
+        started = time.perf_counter()
+        both = status.probe_targets([
+            {"name": "A", "url": root + "/slow"},
+            {"name": "B", "url": root + "/slow"},
+        ])
+        elapsed = time.perf_counter() - started
+        assert [x["up"] for x in both] == [True, True]
+        assert elapsed < 0.75, elapsed
+    finally:
+        probe.shutdown()
+
+    cpu = status.read_cpu_load()
+    mem = status.read_memory()
+    assert cpu.get("load") and len(cpu["load"]) == 3
+    assert mem["total"] > 0 and mem["used"] >= 0
+    data_dir = s.data_dir
+    disks = status.read_disks([data_dir, "/no/such/status-disk"])
+    assert disks[0]["total"] > 0 and disks[0]["free"] >= 0
+    assert disks[1]["error"] == "not mounted"
+    with patch.dict(os.environ, {"STATUS_DISKS": data_dir + ",/tmp"}, clear=False):
+        assert status.disk_paths("/data") == [data_dir, "/tmp"]
+    with patch.dict(os.environ, {"STATUS_DISKS": ""}, clear=False):
+        assert status.disk_paths(data_dir) == [data_dir]
+
+    settings = {
+        "plex_token": "tok",
+        "sonarr_url": "http://localhost:8989",
+        "sonarr_api_key": "secret-sonarr",
+        "radarr_url": "http://localhost:7878",
+        "radarr_api_key": "secret-radarr",
+        "bazarr_url": "http://localhost:6767",
+        "bazarr_api_key": "secret-bazarr",
+        "status_services": "Prowlarr|http://127.0.0.1:9696",
+    }
+    names = [t["name"] for t in status.configured_targets(settings, "http://192.168.1.5:32400", True)]
+    assert names == ["Plex", "Sonarr", "Radarr", "Bazarr", "Prowlarr"]
+
+    calls = {"n": 0}
+
+    def fake_probe(url):
+        calls["n"] += 1
+        assert "secret-" not in url
+        return {"up": True, "latency_ms": 7}
+
+    status.reset_cache()
+    with patch.object(status, "probe_http", fake_probe):
+        first = status.snapshot(settings, data_dir, "http://192.168.1.5:32400", True, now=1000)
+        second = status.snapshot(settings, data_dir, "http://192.168.1.5:32400", True, now=1010)
+        third = status.snapshot(settings, data_dir, "http://192.168.1.5:32400", True, now=1000 + status.CACHE_S)
+    assert first is second
+    assert calls["n"] == 10
+    assert third["services"][0]["name"] == "Plex"
+    dumped = json.dumps(first)
+    assert "secret-" not in dumped and "api_key" not in dumped and "internal-body" not in dumped
+    assert "tok" not in dumped
+
+    # Only http(s) is probed, one bad line does not hide the rest, and a reset beats a running refresh.
+    assert status.probe_http("file:///etc/hostname") == {"up": False, "latency_ms": None}
+    assert [r["name"] for r in status.parse_extra_services("A|http://a:1\nbroken\nB|http://b:2", strict=False)] == ["A", "B"]
+    status.reset_cache()
+    old = status.generation()
+    status.reset_cache()
+    status.snapshot({}, data_dir, now=5000, gen=old)
+    assert status.cached(5000) is None
+
+    # A hung lookup cannot hold the refresh, and one account's Plex address never serves another.
+    hang = threading.Event()
+    with patch.object(status, "TIMEOUT_S", 0.1), patch.object(status, "probe_http", lambda url: hang.wait(30) and {}):
+        began = time.monotonic()
+        assert status.probe_targets([{"name": "Hung", "url": "http://x"}]) == [
+            {"name": "Hung", "up": False, "latency_ms": None}]
+        assert time.monotonic() - began < 3
+        assert status.plex_address(lambda: "http://a", "one") == "http://a"
+        assert status.plex_address(lambda: hang.wait(30), "two") is None
+        # A hung probe is not started again, and a late Plex answer is kept.
+        before = threading.active_count()
+        status.probe_targets([{"name": "Hung", "url": "http://x"}])
+        assert threading.active_count() == before
+        slow = threading.Event()
+        assert status.plex_address(lambda: slow.wait(30) and "http://late", "three") is None
+        slow.set()
+        time.sleep(0.05)
+        assert status.plex_address(lambda: hang.wait(30) and "http://later", "three") == "http://late"
+    hang.set()
+
+    with patch.object(status, "probe_http", lambda url: {"up": url == "http://lan", "latency_ms": 1}):
+        assert status.first_up(["http://bridge", "http://lan"]) == "http://lan"
+        assert status.first_up(["http://bridge"]) == "http://bridge" and status.first_up([]) is None
+    # A hung address does not delay one that answers, and cards sharing a URL share one probe.
+    stuck, seen = threading.Event(), []
+    def one(url):
+        seen.append(url)
+        if url == "http://hung":
+            stuck.wait(30)
+        return {"up": True, "latency_ms": 1}
+    with patch.object(status, "probe_http", one):
+        began = time.monotonic()
+        assert status.first_up(["http://hung", "http://good"]) == "http://good"
+        assert time.monotonic() - began < 1
+        twins = status.probe_targets([{"name": "A", "url": "http://twin"}, {"name": "B", "url": "http://twin"}])
+        assert [t["up"] for t in twins] == [True, True]
+        with patch.object(status, "MAX_PROBES", 0):
+            assert status.probe_targets([{"name": "C", "url": "http://full"}])[0]["up"] is False
+    stuck.set()
+
+    ui = ui_source()
+    assert 'style="width' not in ui
+    assert 'id="statusCards"' in ui and 'name="status_services"' in ui
+    assert "/api/dash" in ui and "esc(s.name)" in ui
+    assert "Up" in ui and "Down" in ui
+
+    try:
+        s.settings.update({"status_services": "Prowlarr|file:///etc/passwd"})
+        raise AssertionError("file URL must be rejected")
+    except ValueError:
+        pass
+    s.settings.update({"status_services": "Prowlarr|http://127.0.0.1:9696"})
+    assert "Prowlarr|http://127.0.0.1:9696" in s.settings.all()["status_services"]
+    pub = s.settings.public()
+    assert pub["status_services"] == "Prowlarr|http://127.0.0.1:9696"
+    assert "sonarr_api_key" not in pub
+
+    status.reset_cache()
+    with patch.object(status, "probe_http", lambda url: {"up": True, "latency_ms": 3}), \
+         patch.object(app.Plex, "server_base", lambda self: "http://192.168.1.5:32400"):
+        report = s.dash_report(now=2000)
+    assert report["cpu"]["load"] and report["memory"]["total"] > 0
+    assert report["disks"] and "services" in report
+    blob = json.dumps(report)
+    assert "api_key" not in blob and "plex_token" not in blob
+    assert "secret-sonarr" not in blob and "internal-body" not in blob
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, "dash-pw", "tv-pw"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_port}"
+    ui_auth = {"Authorization": "Basic " + b64.b64encode(b"dash:dash-pw").decode()}
+    tv_auth = {"Authorization": "Basic " + b64.b64encode(b"tv:tv-pw").decode()}
+    try:
+        req = urllib.request.Request(base + "/api/dash", headers=tv_auth)
+        try:
+            urllib.request.urlopen(req)
+            raise AssertionError("TV_PASSWORD must not read /api/dash")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403
+        status.reset_cache()
+        with patch.object(status, "probe_http", lambda url: {"up": False, "latency_ms": None}), \
+             patch.object(app.Plex, "server_base", lambda self: "http://192.168.1.5:32400"):
+            req = urllib.request.Request(base + "/api/dash", headers=ui_auth)
+            with urllib.request.urlopen(req) as r:
+                body = json.loads(r.read())
+        assert r.status == 200
+        assert any(x["name"] == "Sonarr" for x in body["services"])
+        assert "sonarr_api_key" not in json.dumps(body)
+        try:
+            urllib.request.urlopen(base + "/api/dash")
+            raise AssertionError("unauthenticated /api/dash must fail")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401
+        bad = urllib.request.Request(base + "/api/settings", method="POST",
+                                     data=json.dumps({"status_services": "Nope"}).encode(),
+                                     headers={**ui_auth, "Content-Type": "application/json"})
+        try:
+            urllib.request.urlopen(bad)
+            raise AssertionError("bad extra services must be rejected")
+        except urllib.error.HTTPError as e:
+            assert e.code == 400
+    finally:
+        srv.shutdown()
+
+    s.settings.update({"status_services": ""})
+    status.reset_cache()
+    print("status card tests OK")
+
+
+status_card_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
 print("ALL OK")

@@ -40,6 +40,12 @@
       <button id="syncBtn" class="primary" type="button">Sync now</button>
       <span id="ver" class="muted small"></span>
     </div>
+    <section id="statusCards" class="status-board" aria-labelledby="statusHeading">
+      <h2 id="statusHeading" class="eyebrow">Status</h2>
+      <div id="statusHost" class="status-host"></div>
+      <ul id="statusServices" class="status-services"></ul>
+      <p id="statusMsg" class="small muted" role="status"></p>
+    </section>
     <div class="grid">
       <div>
         <div id="runBox" class="muted">No sync yet.</div>
@@ -457,6 +463,12 @@
           <label><input type="checkbox" name="notify_discovery"> Notify Discovery</label>
           <label class="jf-only"><input type="checkbox" name="notify_available"> Notify when a saved title becomes available</label>
         </div></div>
+      </fieldset>
+      <fieldset>
+        <legend>Status cards <span class="muted small">optional</span></legend>
+        <div class="row"><label for="status_services">Extra services</label>
+          <textarea id="status_services" name="status_services" rows="4" placeholder="Prowlarr|http://192.168.x.x:9696&#10;SABnzbd|http://192.168.x.x:8080"></textarea></div>
+        <div class="row"><label></label><div class="muted small">One service per line: Name|http://host:port. Plex, Sonarr, Radarr and Bazarr are checked from the settings above. A reply of any HTTP status counts as up.</div></div>
       </fieldset>
       <fieldset id="updater-settings">
         <legend>TV updates</legend>

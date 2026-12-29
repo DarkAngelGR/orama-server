@@ -336,6 +336,13 @@ assert(js.includes("/api/tv/watchlist/follows") && js.includes("/api/tv/person/s
 assert(js.includes("/api/tv/watchlist/franchises") && js.includes("/api/tv/calendar?days=30"), "Franchise/calendar calls missing");
 assert(html.includes('name="subtitle_retry_max"') && html.includes('name="subtitle_min_score"'), "Retry limits missing");
 assert(html.includes('name="jellyfin_api_key"'), "Jellyfin API key field missing");
+assert(html.includes('id="statusCards"') && html.includes('id="statusHost"') && html.includes('id="statusServices"'),
+  "Overview status cards missing");
+assert(html.includes('name="status_services"') && html.includes('for="status_services"'),
+  "Extra status services setting missing");
+assert(js.includes("/api/dash") && js.includes("esc(s.name)") && js.includes('up ? "Up" : "Down"'),
+  "Status cards must fetch /api/dash, escape names, and label up/down in text");
+assert(css.includes(".status-services") && css.includes(".status-host"), "Status card layout missing");
 assert(js.includes("Retry Greek subtitles") && js.includes("Searching ("), "Watch status labels missing");
 assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Dashboard must not persist tokens in web storage");
 
@@ -385,6 +392,15 @@ function defaultFetch(handlers) {
       if (hit) return hit;
     }
     if (pathName === "/api/status") return jsonResponse({interval_min: 30, recent: [], updates: {}});
+    if (pathName === "/api/dash") return jsonResponse({
+      cpu: {load: [0.42, 0.3, 0.2]},
+      memory: {used: 4 * 1024 ** 3, total: 8 * 1024 ** 3},
+      disks: [{path: "/data", free: 10 * 1024 ** 3, total: 40 * 1024 ** 3}],
+      services: [
+        {name: "Plex", up: true, latency_ms: 12},
+        {name: "Sonarr", up: false, latency_ms: null},
+      ],
+    });
     if (pathName === "/api/tv-errors") return jsonResponse({logs: [], perf: [], auto_fetches: []});
     if (pathName === "/api/cleanup") return jsonResponse({pending: [], kept: []});
     if (pathName === "/api/settings") return jsonResponse({});
@@ -427,6 +443,15 @@ async function signIn() {
 fetchImpl = defaultFetch();
 await flush();
 await wait(20);
+await vm.runInContext("refresh()", sandbox);
+await flush();
+assert($("#statusHost").textContent.includes("CPU load") && $("#statusHost").textContent.includes("Memory used"),
+  "Overview must show host status cards");
+assert($("#statusServices").textContent.includes("Plex") && $("#statusServices").textContent.includes("Up"),
+  "A reachable service must be labelled Up");
+assert($("#statusServices").textContent.includes("Sonarr") && $("#statusServices").textContent.includes("Down"),
+  "An unreachable service must be labelled Down");
+assert(fetchLog.some(x => x.path === "/api/dash"), "Overview must load /api/dash");
 await signIn();
 assert($("#wlWho").textContent.includes("Ada"), "Sign-in should show the profile");
 assert($("#wlList").textContent.includes("Inception"), "Watchlist should render saved titles");
@@ -1230,5 +1255,39 @@ vm.runInContext("settingsLoaded = true", sandbox);
 fetchImpl = async () => ({ok: false, status: 400, text: async () => '{"error":"Enter the API key again"}'});
 await vm.runInContext("form.onsubmit({preventDefault() {}})", sandbox);
 assert($("#saveMsg").textContent === "Enter the API key again", "A rejected save must show its error");
+
+const heroBefore = $("#heroTitle").textContent;
+const recentBefore = $("#recentBox").textContent;
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/dash") return jsonResponse({
+    cpu: {load: [1.1, 1.0, 0.9]},
+    memory: {used: 1024, total: 2048},
+    disks: [{path: "/data", free: 100, total: 200}],
+    services: [{name: "<img src=x onerror=alert(1)>", up: true, latency_ms: 9}],
+  });
+});
+await vm.runInContext("refresh()", sandbox);
+await flush();
+assert($("#statusServices").textContent.includes("<img src=x onerror=alert(1)>"),
+  "User-provided service names must be shown as text");
+assert(!$("#statusServices").querySelector("img"),
+  "A service name must not become HTML");
+assert($("#statusServices").textContent.includes("Up"),
+  "Escaped names must still show the Up label");
+assert(js.includes("esc(s.name)"), "Status card names must go through esc()");
+
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/status") return jsonResponse({
+    interval_min: 15, recent: [{title: "Keep Me", result: "added"}], updates: {},
+  });
+  if (pathName === "/api/dash") return {ok: false, status: 500, text: async () => "nope"};
+});
+await vm.runInContext("refresh()", sandbox);
+await flush();
+assert($("#heroTitle").textContent, "A failed status call must leave the Overview headline");
+assert($("#recentBox").textContent.includes("Keep Me"),
+  "A failed status call must not break the rest of Overview");
+assert($("#statusMsg").textContent, "A failed status call must say that status is unavailable");
+assert(heroBefore !== undefined && recentBefore !== undefined, "Overview nodes must still exist");
 
 console.log("dashboard tests OK");

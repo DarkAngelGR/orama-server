@@ -232,6 +232,7 @@ The same image is published as `ghcr.io/darkangelgr/watchlist-sync` with the sam
 - **Requests** from Orama on Jellyfin go straight to Sonarr or Radarr. On Plex, a watchlist add syncs right away.
 - **Disk cleanup** can remove titles this server added after they are watched, or after nobody plays them. It stays off until you turn a rule on.
 - **TV updates** watch the Orama releases and install the `.wgt` on a Samsung TV with Apps2Samsung.
+- **Overview status cards** show whether Plex, Sonarr, Radarr, Bazarr and any extra services you add are up, plus CPU load, memory used, and disk free space.
 
 Removing a title from a watchlist does not delete it. Excluding someone can. The dialog shows what would go and what stays. Only titles this server added are ever deleted.
 
@@ -271,8 +272,24 @@ must send the profile token so request limits and approval apply.
 | `INSTALLER_PORT` | `0` | Old installer paths for TVs that still call port 8790. Off unless you set a port. |
 | `ALLOWED_HOSTS` | | Extra host names, comma-separated |
 | `A2S_BIN` | `apps2samsung-cli` | Installer binary, if it is not on `PATH` |
+| `STATUS_DISKS` | data directory | Comma-separated paths whose free and total space the Overview cards show |
+| `STATUS_SERVICES` | (none) | Extra Overview services, one `Name\|http://host:port` per line. Saved Settings win. |
 
 The image includes Apps2Samsung CLI v3.3.1, checked against a pinned hash.
+
+### Status cards
+
+The Overview page checks the Plex server this account owns, plus Sonarr, Radarr and Bazarr when those URLs are set. Add Prowlarr, SABnzbd, qBittorrent or anything else under **Settings › Status cards**, one `Name|http://host:port` per line. A reply of any HTTP status counts as up. The cards do not use API keys and do not show response bodies. `TV_PASSWORD` cannot read this status.
+
+CPU load and memory come from the machine the container can see. Disk space is the data directory unless you set `STATUS_DISKS`. Inside Docker that is the container's view of those paths. To show a host disk, mount it read-only and point `STATUS_DISKS` at the mount:
+
+```yaml
+    volumes:
+      - ./data:/data
+      - /volume1:/host/volume1:ro
+    environment:
+      - STATUS_DISKS=/data,/host/volume1
+```
 
 ### Certificate
 

@@ -56,6 +56,7 @@ import manage
 import lists
 import avail
 import approvals
+import status
 
 log = logging.getLogger("orama-server")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -64,7 +65,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.8.0"
+VERSION = "3.9.0"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -155,6 +156,8 @@ FIELDS = {
     "allow_reinstall": ("ALLOW_REINSTALL", False, bool),
     "github_token": ("GITHUB_TOKEN", "", str),
     "github_repo": ("GITHUB_REPO", "DarkAngelGR/orama", str),
+    # Extra Overview status cards. One Name|http://host:port per line.
+    "status_services": ("STATUS_SERVICES", "", str),
 }
 SECRETS = ("plex_token", "sonarr_api_key", "radarr_api_key", "bazarr_api_key", "tmdb_api_key",
            "ntfy_token", "discord_webhook", "github_token", "jellyfin_api_key")
@@ -294,6 +297,11 @@ class Settings:
         for k in URL_FIELDS:
             if k in changes and url_embeds_credentials(changes.get(k)):
                 raise ValueError("URLs must not include a username or password")
+        # Only when edited: a bad value from the environment must not block other saves.
+        # The textarea turns CRLF into LF, which is not an edit.
+        lines = lambda v: str(v or "").replace("\r\n", "\n").strip()
+        if "status_services" in changes and lines(changes["status_services"]) != lines(current.get("status_services")):
+            status.parse_extra_services(changes.get("status_services"))
         for k, v in changes.items():
             if k not in FIELDS:
                 continue
@@ -1033,15 +1041,21 @@ class Plex:
 
     def server_base(self):
         """Local connection of the owned Plex Media Server, if the token can see one."""
+        return next(iter(self.server_bases()), None)
+
+    def server_bases(self):
+        """Every address of the owned server, local ones first."""
         data = self._get_json(f"{PLEXTV}/api/v2/resources", includeHttps=1, includeRelay=1)
         rows = data if isinstance(data, list) else []
         servers = [r for r in rows if isinstance(r, dict) and r.get("owned") and r.get("provides") == "server"]
         if not servers:
-            return None
+            return []
         conns = [c for c in (servers[0].get("connections") or []) if isinstance(c, dict) and isinstance(c.get("uri"), str)]
         local = [c for c in conns if c.get("local") and not c.get("relay")]
-        pick = local or [c for c in conns if not c.get("relay")] or conns
-        return pick[0]["uri"].rstrip("/") if pick else None
+        direct = [c for c in conns if not c.get("relay")]
+        ordered = local + [c for c in direct if c not in local]
+        ordered += [c for c in conns if c not in ordered]
+        return [c["uri"].rstrip("/") for c in ordered]
 
     def _server_json(self, base, path, **params):
         return self._get_json(base + path, **params)
@@ -2378,6 +2392,21 @@ class Syncer:
             "last_sync_age_s": age,
             "last_sync_errors": errors,
         }
+
+    def dash_report(self, now=None):
+        """Admin Overview cards: service up/down, CPU load, memory, disk."""
+        hit = status.cached(now)
+        if hit is not None:
+            return hit
+        gen = status.generation()  # before reading settings, so a save during this refresh wins
+        settings = self.settings.all()
+        plex_url = None
+        plex_configured = bool(settings.get("plex_token"))
+        if plex_configured:
+            plex = Plex(settings["plex_token"], self.client_id, self.state)
+            plex_url = status.plex_address(
+                lambda: status.first_up(plex.server_bases()), settings["plex_token"])
+        return status.snapshot(settings, self.data_dir, plex_url, plex_configured, now=now, gen=gen)
 
     # -- excluding a user
     def deletion_plan(self, username):
@@ -5299,6 +5328,8 @@ def make_handler(syncer, ui_password, tv_password=""):
                     "action": syncer.get_action(),
                     "updates": syncer.updater.summary(),
                 })
+            if p == "/api/dash":
+                return self._send(200, syncer.dash_report())
             if p == "/api/settings":
                 return self._send(200, syncer.settings.public())
             if p == "/api/cleanup":
@@ -5762,6 +5793,7 @@ def make_handler(syncer, ui_password, tv_password=""):
                     return self._send(502, {"error": safe_err(e, syncer.all_secrets())})
                 syncer.settings.update({"plex_token": token})
                 syncer.state.set("plex_account", json.dumps(acct))
+                status.reset_cache()
                 log.info("Signed in to Plex as %s", acct.get("username", "?"))
                 syncer.wake.set()
                 return self._send(200, {"done": True, "account": acct})
@@ -5769,6 +5801,7 @@ def make_handler(syncer, ui_password, tv_password=""):
                 syncer.settings.update({"plex_token": ""})
                 syncer.state.set("plex_account", "null")
                 syncer.users = []
+                status.reset_cache()
                 return self._send(200, {"ok": True})
             if p == "/api/settings":
                 body.pop("plex_token", None)  # only the sign-in flow sets this
@@ -5776,6 +5809,7 @@ def make_handler(syncer, ui_password, tv_password=""):
                     syncer.settings.update(body)
                 except ValueError as e:
                     return self._send(400, {"error": str(e)})
+                status.reset_cache()
                 syncer.wake.set()
                 return self._send(200, syncer.settings.public())
             if p in ("/api/cleanup/keep", "/api/cleanup/unkeep"):
