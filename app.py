@@ -64,7 +64,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.8.0-alpha.1"
+VERSION = "3.8.0"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -3701,6 +3701,9 @@ class Syncer:
                 token, ext_id, _, _ = attempt
                 if token == trigger:
                     return {"status": self._reconcile_auto(arr, attempt) if ext_id == tmdb else "trigger-conflict"}
+            held = approvals.auto_fetch_hold(self.state, trigger, tmdb)
+            if held:
+                return held
             return {"status": "not-recorded"}
 
     def tv_auto_precheck(self, tmdb):

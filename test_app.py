@@ -1,4 +1,4 @@
-import json, os, re, tempfile
+import json, os, re, tempfile, time
 import urllib.parse
 import requests
 import app
@@ -4260,6 +4260,100 @@ def native_watchlist_tests():
         assert approvals.reserve_auto(s, bea, dune, "pending-trig", "pending") == held
         s.settings.update({"request_limit_day": 0})
 
+        # Identical concurrent POSTs share one reservation. A late success must still count.
+        s.settings.update({"request_approval": False, "request_limit_day": 0, "auto_fetch": True})
+        s.cfg = app.Config(s.settings.all())
+        approvals.ensure_table(s.state.db)
+        used = s.state.db.execute(
+            "SELECT COUNT(*) FROM request_queue WHERE profile=? AND created_at>=? "
+            "AND status IN ('pending','approved','sent','sending','approving')",
+            ("srv-home:user-ada", int(time.time()) - 86400),
+        ).fetchone()[0]
+        s.settings.update({"request_limit_day": int(used) + 1})
+        s.cfg = app.Config(s.settings.all())
+        first_in = threading.Event()
+        second_in = threading.Event()
+        fail_now = threading.Event()
+        succeed_now = threading.Event()
+        fetch_n = {"i": 0}
+        fetch_lock = threading.Lock()
+
+        def split_fetch(tid, trigger):
+            with fetch_lock:
+                fetch_n["i"] += 1
+                n = fetch_n["i"]
+            if n == 1:
+                first_in.set()
+                fail_now.wait(2)
+                raise RuntimeError("transient auto-fetch failure")
+            second_in.set()
+            succeed_now.wait(2)
+            return {"status": "added"}
+
+        try:
+            with patch.object(s, "tv_auto_precheck", return_value=None), \
+                 patch.object(s, "tv_auto_fetch", side_effect=split_fetch):
+                race = []
+
+                def run_race():
+                    race.append(wl("/api/tv/auto-fetch", {"tmdb": 603, "triggerId": "ada-race"},
+                                   token="tok-ada-secret"))
+
+                t1 = threading.Thread(target=run_race)
+                t1.start()
+                assert first_in.wait(2)
+                t2 = threading.Thread(target=run_race)
+                t2.start()
+                assert second_in.wait(2)
+                fail_now.set()
+                t1.join(2)
+                succeed_now.set()
+                t2.join(2)
+                codes = sorted(r[0] for r in race)
+                assert 200 in codes, race
+                row = s.state.db.execute(
+                    "SELECT r.status FROM auto_fetch_quota q JOIN request_queue r ON r.id=q.req_id "
+                    "WHERE q.trigger=?", ("ada-race",),
+                ).fetchone()
+                assert row and row[0] == "sent", row
+                code, blocked, _ = wl("/api/tv/auto-fetch", {"tmdb": 604, "triggerId": "ada-race-next"},
+                                      token="tok-ada-secret")
+                assert code == 429, (code, blocked)
+        finally:
+            fail_now.set()
+            succeed_now.set()
+            s.settings.update({"request_limit_day": 0, "auto_fetch": False})
+            s.cfg = app.Config(s.settings.all())
+
+        # Approval-held auto-fetch must be visible to GET, and a deny must stick to the trigger.
+        s.settings.update({"request_approval": True, "request_limit_day": 0, "auto_fetch": True})
+        s.cfg = app.Config(s.settings.all())
+        try:
+            with patch.object(s, "tv_auto_precheck", return_value=None):
+                code, held_auto, _ = wl("/api/tv/auto-fetch", {"tmdb": 605, "triggerId": "ada-hold"},
+                                        token="tok-ada-secret")
+                assert code == 200 and held_auto.get("status") == "pending", held_auto
+                code, held_get, _ = wl("/api/tv/auto-fetch?tmdb=605&triggerId=ada-hold",
+                                       token="tok-ada-secret")
+                assert code == 200 and held_get.get("status") == "pending", held_get
+                code, denied_hold, _ = wl("/api/requests/decide",
+                                          {"id": held_auto["id"], "action": "deny"})
+                assert code == 200 and denied_hold.get("status") == "denied", denied_hold
+                code, retry_hold, _ = wl("/api/tv/auto-fetch", {"tmdb": 605, "triggerId": "ada-hold"},
+                                         token="tok-ada-secret")
+                assert code == 200 and retry_hold.get("status") != "pending", retry_hold
+                pending_again = s.state.db.execute(
+                    "SELECT COUNT(*) FROM request_queue WHERE profile=? AND ext_id=? AND status='pending'",
+                    ("srv-home:user-ada", 605),
+                ).fetchone()[0]
+                assert pending_again == 0, pending_again
+                code, denied_get, _ = wl("/api/tv/auto-fetch?tmdb=605&triggerId=ada-hold",
+                                         token="tok-ada-secret")
+                assert code == 200 and denied_get.get("status") not in ("pending", "not-recorded"), denied_get
+        finally:
+            s.settings.update({"request_approval": False, "auto_fetch": False})
+            s.cfg = app.Config(s.settings.all())
+
         # Saved-only Plex import: admin, isolated token, blocked while Plex sync is configured.
         prev_import = os.environ.get("ORAMA_IMPORT_PLEX_TOKEN")
         os.environ["ORAMA_IMPORT_PLEX_TOKEN"] = "import-plex-token"
@@ -4332,7 +4426,7 @@ def native_watchlist_tests():
         assert "lists.py" in copied
         assert "avail.py" in copied
         assert "approvals.py" in copied
-        assert app.VERSION == "3.8.0-alpha.1"
+        assert app.VERSION == "3.8.0"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -4868,11 +4962,15 @@ def ready_server_tests():
 
 ready_server_tests()
 
+def _day(offset):
+    """Calendar fixtures must stay ahead of today."""
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + offset * 86400))
+
+
 def discovery_tests():
     import base64 as b64
     import logging
     import threading
-    from datetime import datetime, timezone
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from unittest.mock import patch
 
@@ -4977,9 +5075,9 @@ def discovery_tests():
                              "poster_path": "/fg.jpg", "popularity": 50, "adult": False},
                             {"id": 9001, "media_type": "movie", "title": "Shared Hit", "release_date": "2026-06-01",
                              "poster_path": "/sh.jpg", "popularity": 80, "adult": False},
-                            {"id": 9002, "media_type": "movie", "title": "Upcoming Hanks", "release_date": "2026-12-30",
+                            {"id": 9002, "media_type": "movie", "title": "Upcoming Hanks", "release_date": _day(1),
                              "poster_path": "/uh.jpg", "popularity": 20, "adult": False},
-                            {"id": 9003, "media_type": "movie", "title": "Far Future Hanks", "release_date": "2028-06-01",
+                            {"id": 9003, "media_type": "movie", "title": "Far Future Hanks", "release_date": _day(400),
                              "poster_path": "/ff.jpg", "popularity": 10, "adult": False},
                         ],
                         "crew": [],
@@ -5027,8 +5125,8 @@ def discovery_tests():
             if url.endswith("/calendar") and ":7878" in url:
                 return Resp(body=[
                     {"title": "Cinema Night", "year": 2026, "tmdbId": 555, "imdbId": "tt555",
-                     "overview": "Soon", "inCinemas": "2026-12-28T00:00:00Z",
-                     "digitalRelease": "2027-02-01T00:00:00Z", "hasFile": False, "monitored": True,
+                     "overview": "Soon", "inCinemas": _day(2) + "T00:00:00Z",
+                     "digitalRelease": _day(60) + "T00:00:00Z", "hasFile": False, "monitored": True,
                      "images": [{"coverType": "poster", "remoteUrl": "https://img/cn.jpg"}]},
                 ])
             if "/movie" in url and "tmdbId" in (params or {}):
@@ -5234,7 +5332,7 @@ def discovery_tests():
                 "SELECT known_credits FROM followed_people WHERE person_id=31").fetchone()[0] or "[]")
             assert "movie:9003" not in held_known, held_known
             assert not any(n[3] == "person:31:movie:9003" for n in notes), notes
-            enter = int(datetime(2028, 5, 1, tzinfo=timezone.utc).timestamp())
+            enter = int(time.time() + 50 * 86400)
             notes.clear()
             entered = discovery.check_followed_releases(sy, now=enter)
             assert entered["notified"] >= 1, entered
@@ -5399,7 +5497,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.8.0-alpha.1"
+            assert app.VERSION == "3.8.0"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 

@@ -3,7 +3,11 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt
 const api = async (path, opts={}) => {
   const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
   const text = await r.text();
-  try { return text ? JSON.parse(text) : {}; }
+  try {
+    const data = text ? JSON.parse(text) : {};
+    if (r.ok === false && !data.error) data.error = "error " + r.status;
+    return data;
+  }
   catch (e) { return {error: text || ("error " + r.status)}; }
 };
 const ago = ts => {
@@ -21,6 +25,7 @@ let updateState = null;
 let updateTimer = null;
 
 function showPage(name) {
+  if (document.documentElement.classList.contains("no-jellyfin") && document.querySelector('a.jf-only[data-page="' + name + '"]')) name = "overview";
   document.querySelectorAll(".page").forEach(p => p.classList.toggle("hidden", p.id !== "page-" + name));
   document.querySelectorAll(".rail a, .rail-sheet-nav a").forEach(a => a.classList.toggle("on", a.dataset.page === name));
   const more = $("#railMore");
@@ -47,6 +52,15 @@ document.querySelectorAll("[data-page]").forEach(a => a.addEventListener("click"
   showPage(a.dataset.page);
 }));
 window.addEventListener("hashchange", () => showPage(pageFromHash()));
+
+// Only an explicit "not configured" hides anything; a failed request leaves the tabs alone.
+async function hideJellyfinTabs() {
+  const st = await api("/api/tv/watchlist/status").catch(() => null);
+  if (!st || st.jellyfin_configured !== false) return;
+  document.documentElement.classList.add("no-jellyfin");
+  showPage(pageFromHash());
+  loadPendingRequests();
+}
 
 function closeRailMore() {
   const sheet = $("#railSheet");
@@ -201,6 +215,11 @@ async function loadPendingRequests() {
     return;
   }
   const rows = data.items || [];
+  const card = $("#pendingCard");
+  if (card) {
+    const hide = document.documentElement.classList.contains("no-jellyfin") && !rows.length;
+    card.classList.toggle("hidden", hide);
+  }
   box.innerHTML = rows.length ? rows.map(item =>
     `<div class="rowitem"><div><strong>${esc(item.title || "Untitled")}</strong>
       <div class="small muted">${esc(item.name || "Profile")} · ${esc(item.kind)}</div></div>
@@ -395,8 +414,10 @@ function fillSelect(name, options, current, placeholder) {
     `<option value="${esc(o.value)}" ${o.value === current ? "selected" : ""}>${esc(o.label)}</option>`).join("");
 }
 let settings = {};
+let settingsLoaded = false;
 async function loadSettings() {
   settings = await api("/api/settings");
+  if (settings.error) return;
   for (const el of form.elements) {
     if (!el.name) continue;
     if (el.type === "checkbox") el.checked = !!settings[el.name];
@@ -412,6 +433,7 @@ async function loadSettings() {
   form.elements.sonarr_monitor.value = settings.sonarr_monitor;
   form.elements.sonarr_series_type.value = settings.sonarr_series_type;
   form.elements.radarr_min_availability.value = settings.radarr_min_availability;
+  settingsLoaded = true;
 }
 
 form.querySelectorAll("[data-test]").forEach(btn => btn.onclick = async () => {
@@ -447,13 +469,20 @@ form.querySelectorAll("[data-test]").forEach(btn => btn.onclick = async () => {
 
 form.onsubmit = async e => {
   e.preventDefault();
+  // Posting an unfilled form would overwrite every stored setting with blanks.
+  if (!settingsLoaded) {
+    $("#saveMsg").textContent = "Settings did not load. Loading them again, then save.";
+    await loadSettings();
+    return;
+  }
   const data = {};
   for (const el of form.elements) {
     if (!el.name) continue;
     data[el.name] = el.type === "checkbox" ? el.checked : el.value;
   }
   const msg = $("#saveMsg"); msg.textContent = "Saving…";
-  await api("/api/settings", {method:"POST", body: JSON.stringify(data)});
+  const res = await api("/api/settings", {method:"POST", body: JSON.stringify(data)});
+  if (res.error) { msg.textContent = res.error; return; }
   form.querySelectorAll("input[type=password]").forEach(i => i.value = "");
   await loadSettings();
   msg.textContent = "Saved. Syncing now.";
@@ -1889,4 +1918,5 @@ document.addEventListener("click", async e => {
 loadSettings();
 refresh();
 showPage(pageFromHash());
+hideJellyfinTabs();
 setInterval(refresh, 5000);

@@ -165,13 +165,47 @@ def finish_auto(syncer, req_id, ok):
     if not req_id:
         return
     with syncer.state.lock, syncer.state.db:
-        changed = syncer.state.db.execute(
-            "UPDATE request_queue SET status=? WHERE id=? AND status='sending'",
-            ("sent" if ok else "failed", req_id),
-        ).rowcount
+        if ok:
+            # A sibling failure may have marked this sending row failed first.
+            mapped = syncer.state.db.execute(
+                "SELECT 1 FROM auto_fetch_quota WHERE req_id=?", (req_id,)
+            ).fetchone()
+            allowed = ("sending", "failed") if mapped else ("sending",)
+            syncer.state.db.execute(
+                "UPDATE request_queue SET status='sent' WHERE id=? AND status IN (?,?)"
+                if mapped else
+                "UPDATE request_queue SET status='sent' WHERE id=? AND status=?",
+                (req_id, *allowed),
+            )
+            return
+        # Keep the trigger mapping so a concurrent identical success can still finish it.
         # A late failure must not forget a reservation an identical request already completed.
-        if changed and not ok:
-            syncer.state.db.execute("DELETE FROM auto_fetch_quota WHERE req_id=?", (req_id,))
+        syncer.state.db.execute(
+            "UPDATE request_queue SET status=? WHERE id=? AND status='sending'",
+            ("failed", req_id),
+        )
+
+
+def auto_fetch_hold(state, trigger, ext_id):
+    """Approval-held auto-fetch result for this trigger, or None."""
+    with state.lock:
+        row = state.db.execute(
+            "SELECT r.id, r.status, r.ext_id FROM auto_fetch_quota q "
+            "JOIN request_queue r ON r.id=q.req_id WHERE q.trigger=?",
+            (trigger,),
+        ).fetchone()
+    if not row:
+        return None
+    req_id, status, queued_id = row
+    if queued_id != ext_id:
+        return {"status": "trigger-conflict"}
+    if status in ("pending", "approving"):
+        return {"status": "pending", "id": req_id}
+    if status == "denied":
+        return {"status": "denied", "id": req_id}
+    if status == "approved":
+        return {"status": "added", "id": req_id}
+    return None
 
 
 def _set_status(state, req_id, status, decided_by="", now=None):

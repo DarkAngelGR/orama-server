@@ -32,6 +32,7 @@ button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
 :focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .hidden { display: none !important; }
+.no-jellyfin .jf-only { display: none !important; }
 
 .rail {
   position: fixed; z-index: 5; left: 0; top: 0; bottom: 0; width: 232px;

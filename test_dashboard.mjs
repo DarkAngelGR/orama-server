@@ -322,6 +322,16 @@ assert(js.includes("/api/tv/household/profiles") && js.includes("/api/tv/househo
 assert(js.includes("/api/tv/household/movie-night") && js.includes("/api/tv/household/list"), "Household list calls missing");
 assert(html.includes("Shared filmography") && html.includes("Franchise completion") && html.includes("Release calendar"),
   "Discovery cards missing");
+assert(!html.includes('card jf-only" id="discSharedCard"') && html.includes('id="discSharedCard"'),
+  "Shared filmography must stay available without Jellyfin");
+assert(html.includes('card jf-only" id="discFollowCard"') && html.includes('card jf-only" id="discFranchiseCard"'),
+  "Followed people and franchises stay Jellyfin-only");
+assert(html.includes('fieldset class="jf-only"') && html.includes('name="jellyfin_api_key"'),
+  "Jellyfin API key fieldset must hide without Jellyfin");
+assert(html.includes('label class="jf-only"><input type="checkbox" name="request_approval"')
+  && html.includes('label class="jf-only">Daily request limit')
+  && html.includes('label class="jf-only">Weekly request limit'),
+  "Per-profile approval and limits must hide without Jellyfin");
 assert(js.includes("/api/tv/watchlist/follows") && js.includes("/api/tv/person/shared"), "Discovery API calls missing");
 assert(js.includes("/api/tv/watchlist/franchises") && js.includes("/api/tv/calendar?days=30"), "Franchise/calendar calls missing");
 assert(html.includes('name="subtitle_retry_max"') && html.includes('name="subtitle_min_score"'), "Retry limits missing");
@@ -1156,4 +1166,69 @@ assert(js.includes('api("/api/plex/pin/" + pin.id, {method:"POST"})'),
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
+// Without JELLYFIN_URL the Jellyfin tabs are hidden and their links land on Overview.
+fetchImpl = async () => jsonResponse({jellyfin_configured: false});
+sandbox.location.hash = "#watchlist";
+await vm.runInContext("hideJellyfinTabs()", sandbox);
+assert(document.documentElement.classList.contains("no-jellyfin"), "Jellyfin tabs must be hidden");
+vm.runInContext('showPage("household")', sandbox);
+assert($("#page-household").classList.contains("hidden") && !$("#page-overview").classList.contains("hidden"),
+  "A hidden tab must fall back to Overview");
+assert(css.includes(".no-jellyfin .jf-only"), "Hide rule missing");
+assert(!$("#discSharedCard").classList.contains("jf-only"), "Shared filmography must not be Jellyfin-only");
+assert(!$("#discSharedForm") || typeof $("#discSharedForm").onsubmit === "function",
+  "Shared filmography form must work without a Jellyfin session");
+vm.runInContext("wlClearAuth()", sandbox);
+fetchImpl = async (url, opts = {}) => {
+  const pathName = String(url);
+  fetchLog.push({path: pathName, method: (opts.method || "GET").toUpperCase()});
+  if (pathName.startsWith("/api/tv/person/shared")) return jsonResponse({
+    ok: true, people: [{name: "Tom Hanks"}, {name: "Meg Ryan"}],
+    shared: [{title: "Shared Hit", kind: "movie", year: 2026}],
+  });
+  if (pathName === "/api/requests/pending") return jsonResponse({ok: true, items: [
+    {id: 9, title: "Held Movie", name: "Ada", kind: "movie"},
+  ]});
+  return jsonResponse({jellyfin_configured: false});
+};
+$("#discPersonA").value = "Tom Hanks";
+$("#discPersonB").value = "Meg Ryan";
+fetchLog.length = 0;
+$("#discSharedForm").dispatch("submit");
+await wait(20);
+await flush();
+assert(fetchLog.some(x => String(x.path || "").startsWith("/api/tv/person/shared")),
+  "Shared filmography must compare without a Jellyfin session");
+assert($("#discSharedList").textContent.includes("Shared Hit"),
+  "Shared filmography must render without a Jellyfin session");
+assert($("#pendingCard") && !$("#pendingCard").classList.contains("jf-only"),
+  "Pending approvals must be able to stay visible without Jellyfin");
+await vm.runInContext("loadPendingRequests()", sandbox);
+assert(!$("#pendingCard").classList.contains("hidden") && $("#pendingBox").textContent.includes("Held Movie"),
+  "Pending approval controls must stay visible when items remain");
+fetchImpl = async (url) => {
+  if (String(url) === "/api/requests/pending") return jsonResponse({ok: true, items: []});
+  return jsonResponse({jellyfin_configured: false});
+};
+await vm.runInContext("loadPendingRequests()", sandbox);
+assert($("#pendingCard").classList.contains("hidden"),
+  "Empty pending approvals may hide when Jellyfin is not configured");
+
+// A failed settings load must never let Save overwrite stored settings.
+vm.runInContext("settingsLoaded = false", sandbox);
+fetchImpl = async (url, opts = {}) => {
+  fetchLog.push({path: String(url), method: (opts.method || "GET").toUpperCase()});
+  return {ok: false, status: 503, text: async () => ""};
+};
+fetchLog.length = 0;
+await vm.runInContext("loadSettings()", sandbox);
+await vm.runInContext("form.onsubmit({preventDefault() {}})", sandbox);
+assert(!vm.runInContext("settingsLoaded", sandbox), "An empty 503 must not count as loaded");
+assert(!fetchLog.some(x => x.method === "POST"), "Save must not post before settings load");
+
+vm.runInContext("settingsLoaded = true", sandbox);
+fetchImpl = async () => ({ok: false, status: 400, text: async () => '{"error":"Enter the API key again"}'});
+await vm.runInContext("form.onsubmit({preventDefault() {}})", sandbox);
+assert($("#saveMsg").textContent === "Enter the API key again", "A rejected save must show its error");
+
 console.log("dashboard tests OK");

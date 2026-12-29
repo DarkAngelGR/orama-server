@@ -55,41 +55,71 @@ and Bazarr is told about them. The same page installs a new Orama release on a S
   </tr>
 </table>
 
-## The 3.8 alpha on `main`
+## New in 3.8
 
-`main` is ahead of the published image. It adds, mostly for Jellyfin households:
-
-- saved titles, named lists and requests with optional approval and limits
+- saved titles, named lists and requests
 - ready-to-watch checks with Greek subtitle retries
 - followed people, shared filmography, franchise completion and a release calendar
 - household sharing and Movie Night, and a phone companion at `/companion`
 - optional [AI discovery](recommendations/README.md) for Orama
 
-It is a prerelease, so the release workflow publishes no image for it. Build it yourself. To
-upgrade a real installation, back up the data volume first and use the new image with your
-existing compose file.
+**Most of this needs Jellyfin.** Without `JELLYFIN_URL` the Watchlist, Household, Manage and Phone
+pages, following and franchise completion are hidden. Plex watchlist sync, cleanup, TV updates and
+shared filmography (needs a TMDB key) work as before.
 
-### Try it locally first
+**Experimental:** request approval and daily or weekly request limits. Both are off by default. Do
+not rely on them yet:
 
-The registry instructions further down are for the published release. Keep your normal
-installation running separately. The alpha uses a new Docker volume, listens on this computer at
-[localhost:18789](http://127.0.0.1:18789) and disables the old installer port.
+- simultaneous retries of one request can get it through without counting against the limit
+- a denied request can show up again as pending
+- a request that timed out in Radarr can count against the limit although nothing was added
+- approving while dry run is on reports the title as added
+- another profile that reuses the same request ID can see its approval status
+
+### Upgrading from 2.0.0
+
+Back up the data folder first. **3.8.0 removes parts of 2.0.0:**
+
+- **The converter** (DTS and Dolby Vision) is gone. Delete the `/api/hooks/arr` webhooks in Sonarr and Radarr.
+- **The dashboard on port 8765** is gone, with container updates. Keep your previous dashboard if you need it.
+  `MEDIADASH_PASSWORD`, `ORAMA_PARTS`, the `config.yaml` mount and the Docker socket are no longer used; remove them.
+
+Before pulling the new image:
+
+1. **Set `UI_PASSWORD`.** It was optional; without it the server now refuses to start. This also
+   applies to the `watchlist-sync` image name.
+2. **Move the TV updater's files:** `apps2samsung/` (the certificate) and `state.json` (installed
+   version and log) from `<data>/installer/` into `<data>`, your `DATA_DIR` folder. If you had set
+   `INSTALLER_DATA_DIR`, move them from that folder instead. Keep `DATA_DIR` and its volume as they are.
+3. **Old TVs:** port 8790 is now off. Set `INSTALLER_PORT=8790` if your TV app still uses it.
+4. **TV password:** `INSTALLER_PASSWORD` is no longer read. On every TV, under
+   **Settings › Download service**, enter your `UI_PASSWORD` or `TV_PASSWORD`.
+
+Then run `docker compose pull && docker compose up -d`.
+
+3.8.0 also trims old history: an add older than 180 days, for a title no longer on any watchlist, is
+removed along with who asked for it. Keep your backup if you want that record.
+
+### Try it beside your current install
+
+This runs a separate copy with its own Docker volume at
+[localhost:18789](http://127.0.0.1:18789), with the old installer port off. It needs Jellyfin.
 
 1. Copy the two alpha settings from [.env.example](.env.example) into a local
    `.env` file. Set `ORAMA_ALPHA_PASSWORD` to a separate password and
    `JELLYFIN_URL` to the trusted base URL reachable **from the container**.
    Prefer HTTPS. A loopback address there would point back at the container.
-2. Build from this directory and start the alpha.
+2. Build from this directory and start it.
 
    ```sh
    docker compose -f compose.alpha.yaml up -d --build
    ```
 
-3. Open the local link and use any username with the alpha password.
+3. Open the local link and use any username with that password.
    Start with fresh data. Leave Plex, TV installation, cleanup and live
    requests disabled during testing. Saved settings override environment
    defaults, including dry run.
-4. To stop the alpha and keep its data, run
+4. To stop it and keep its data, run
    `docker compose -f compose.alpha.yaml down`. The named volume is reused
    next time. Keep that volume separate from production data and certificates.
 
@@ -115,7 +145,7 @@ page requires a fresh sign-in.
   a request. Back up the entire data volume separately for settings, Plex
   history and signing certificates.
 - Restricted Jellyfin profiles are excluded from this first version.
-  The alpha TV client can show saved titles alongside recent TV requests.
+  The beta TV client can show saved titles alongside recent TV requests.
   Older clients keep their local history. Plex sync operates independently.
 
 ### Import a Plex watchlist once
@@ -154,7 +184,7 @@ session to anyone able to observe that traffic. Never expose the dashboard
 to the public internet. Use a separate test account and a trusted device.
 
 On the matching TV beta, enter the server address with its port under
-**Settings › Download service** and use the alpha password. The default alpha
+**Settings › Download service** and use the server password. The test copy's
 port is `18789`. The TV uses the current Jellyfin profile for saved titles.
 Use **Save** for later and **Request** only to submit a download request.
 The regular installer does not install these beta packages.
@@ -242,8 +272,7 @@ must send the profile token so request limits and approval apply.
 | `ALLOWED_HOSTS` | | Extra host names, comma-separated |
 | `A2S_BIN` | `apps2samsung-cli` | Installer binary, if it is not on `PATH` |
 
-To pin the Apps2Samsung CLI, build with `docker compose build --build-arg A2S_VERSION=v3.0.0-beta`.
-The default is the newest release that includes the command-line tool.
+The image includes Apps2Samsung CLI v3.3.1, checked against a pinned hash.
 
 ### Certificate
 
@@ -271,6 +300,8 @@ Set `INSTALLER_PORT=8790` to serve the old paths: `GET /health`, `GET /api/statu
 Cross-origin calls are allowed from the TV app and from other devices on your network, not from other websites.
 
 ## Moving from Watchlist Sync and the installer
+
+Coming from Orama Server 2.0.0, follow [Upgrading from 2.0.0](#upgrading-from-200) instead.
 
 1. Point the compose file at `ghcr.io/darkangelgr/orama-server:latest` and name the service `orama-server`. The old `watchlist-sync` image name receives the same updates if you have not switched yet.
 2. Keep the existing `./data` volume. The database and settings files are unchanged.
