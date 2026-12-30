@@ -27,6 +27,7 @@ jobs:
         run: |
           pip install -r requirements.txt
           python test_app.py
+          node test_dashboard.mjs
 
   release:
     needs: test

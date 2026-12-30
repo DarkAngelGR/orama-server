@@ -22,7 +22,7 @@ jobs:
       - name: Install server test dependency
         run: python -m pip install requests
       - name: Check Python syntax
-        run: python -m compileall -q app.py recommendations/app.py recommendations/test_app.py
+        run: python -m compileall -q app.py updater.py recommendations/app.py recommendations/test_app.py
       - name: Run existing server regression tests
         run: python test_app.py
       - name: Test recommendation service without live servers

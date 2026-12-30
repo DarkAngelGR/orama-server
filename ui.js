@@ -23,6 +23,7 @@ let lastStatus = null;
 let dismissed = null;
 let updateState = null;
 let updateTimer = null;
+let containerTimer = null;
 
 function showPage(name) {
   if (document.documentElement.classList.contains("no-jellyfin") && document.querySelector('a.jf-only[data-page="' + name + '"]')) name = "overview";
@@ -32,7 +33,7 @@ function showPage(name) {
   if (more) more.classList.toggle("on", !!document.querySelector('.rail-extra[data-page="' + name + '"]'));
   closeRailMore();
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
-  if (name === "updates") loadUpdates();
+  if (name === "updates") { loadUpdates(); loadContainers(); }
   if (name === "watchlist") loadWatchlist();
   if (name === "discovery") loadDiscovery();
   if (name === "household") loadHousehold();
@@ -407,6 +408,76 @@ function renderDash(data) {
     </li>`;
   }).join("");
 }
+
+function paintContainers(s) {
+  const off = $("#cuOff");
+  const on = $("#cuOn");
+  if (!off || !on) return;
+  if (!s || s.present === false) {
+    clearInterval(containerTimer);
+    containerTimer = null;
+    off.classList.remove("hidden");
+    on.classList.add("hidden");
+    return;
+  }
+  off.classList.add("hidden");
+  on.classList.remove("hidden");
+  const status = $("#cuStatus");
+  if (s.check_error) status.textContent = s.check_error;
+  else if (s.checking) status.textContent = "Checking…";
+  else status.textContent = s.checked ? ("Checked " + ago(s.checked)) : "No check yet.";
+  const list = $("#cuList");
+  list.textContent = "";
+  const items = s.items || [];
+  if (!items.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted small";
+    empty.textContent = "No containers reported.";
+    list.appendChild(empty);
+  } else {
+    items.forEach(it => {
+      const row = document.createElement("div");
+      row.className = "cu-row";
+      const left = document.createElement("div");
+      const name = document.createElement("strong");
+      name.textContent = it.name || "";
+      const image = document.createElement("div");
+      image.className = "small muted";
+      image.textContent = it.image || "";
+      left.appendChild(name);
+      left.appendChild(image);
+      const mid = document.createElement("div");
+      const chip = document.createElement("span");
+      chip.className = "chip";
+      chip.textContent = it.message || it.state || "unknown";
+      mid.appendChild(chip);
+      row.appendChild(left);
+      row.appendChild(mid);
+      list.appendChild(row);
+    });
+  }
+  const busy = !!s.checking;
+  if (busy && !containerTimer) containerTimer = setInterval(loadContainers, 2000);
+  if (!busy && containerTimer) { clearInterval(containerTimer); containerTimer = null; }
+}
+
+async function loadContainers() {
+  try {
+    const s = await api("/api/containers");
+    if (s && s.error && s.present === undefined) {
+      paintContainers({present: false});
+      const off = $("#cuOff");
+      if (off) off.textContent = s.error;
+      return;
+    }
+    paintContainers(s);
+  } catch (e) {
+    const off = $("#cuOff");
+    if (off) off.textContent = e.message || "Could not read container checks.";
+  }
+}
+
+if ($("#cuCheck")) $("#cuCheck").onclick = () => loadContainers();
 
 async function refresh() {
   try { renderStatus(await api("/api/status")); } catch (e) {}

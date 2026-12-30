@@ -81,7 +81,8 @@ not rely on them yet:
 Back up the data folder first. **3.8.0 removes parts of 2.0.0:**
 
 - **The converter** (DTS and Dolby Vision) is gone. Delete the `/api/hooks/arr` webhooks in Sonarr and Radarr.
-- **The dashboard on port 8765** is gone, with container updates. Keep your previous dashboard if you need it.
+- **The dashboard on port 8765** is gone, with container updates. Orama now has an optional
+  check that shows which images have updates; keep your previous dashboard if you need one-click updates.
   `MEDIADASH_PASSWORD`, `ORAMA_PARTS`, the `config.yaml` mount and the Docker socket are no longer used; remove them.
 
 Before pulling the new image:
@@ -220,6 +221,27 @@ Open **http://&lt;server-ip&gt;:8789**.
 3. **Save.** The first syncs are a dry run. When the list looks right, untick **Dry run** and save again.
 
 To update: `docker compose pull && docker compose up -d`. Settings, the Plex sign-in and the history live in `./data`.
+
+The snippet above is enough to start. Optional container update checks use a commented `orama-updater` block in the repository [`docker-compose.yml`](docker-compose.yml); copy that file if you want those checks.
+
+### Optional container update checks
+
+Off by default. The web app never mounts the Docker socket. A second service, `orama-updater`, uses the same image with `python updater.py`, `network_mode: none`, and no published port. The two talk over a Unix socket in a shared volume (`0660` on the socket, `0750` on its directory). Socket access is root-equivalent even for code that only reads, which is why the check runs in a separate container.
+
+1. Uncomment `orama-updater` in the repository `docker-compose.yml`, the matching volume line on `orama-server`, and the `volumes:` block. Leave the web volume read-only (`orama-updater:/run/orama-updater:ro`). The quick-start snippet does not include this block.
+2. `UI_PASSWORD` is already required on the web app. Set `TV_PASSWORD` for the TV; do not give a TV the UI password.
+3. Mount the Docker socket into the updater. On rootless Docker only the source path changes:
+
+   ```yaml
+   volumes:
+     - /run/user/1000/docker.sock:/var/run/docker.sock
+     # or: ${XDG_RUNTIME_DIR}/docker.sock:/var/run/docker.sock
+   ```
+
+   On rootless Docker Engine older than 29.5, `network_mode: host` does not publish the web port on the host. Publish it instead, for example `"8789:8789"`, and drop host networking for that install.
+4. `docker compose up -d`. Open **Updates**. If the checker is missing, the page says how to turn it on.
+
+The checker lists compose-labelled containers and reports whether the registry digest for the tag matches the running image, whether the container is running the image currently tagged locally, is pinned, was built locally, or could not be checked. A differing registry digest means the tag points to a different image, which is not necessarily newer (a tag can be moved back) and may not differ for this platform. A local tag pointing at a different image ID means the container is not running the image currently tagged locally, which can happen after a local rebuild. It sends only GET requests to Docker. It never pulls, creates, stops, or deletes. The page shows the container name, image, and state. Update containers the way you normally do. Dashboard admin login only. A request with no Origin header is accepted. The scheme is ignored so a reverse proxy that terminates HTTPS still matches. Origin `null`, the TV login, and other websites are refused.
 
 The same image is published as `ghcr.io/darkangelgr/watchlist-sync` with the same tags, so an old Watchlist Sync compose file keeps updating until you switch the image name.
 
@@ -375,8 +397,9 @@ independently of the model.
 
 ## For developers
 
-`app.py` is the service (Python standard library plus `requests`). `ui.html`, `ui.css` and `ui.js`
-are the page. `python test_app.py` runs the tests against fake Plex, Sonarr and Radarr.
+`app.py` is the service (Python standard library plus `requests`). `updater.py` is the optional
+container update checker. `ui.html`, `ui.css` and `ui.js` are the page. `python test_app.py` runs the
+tests against fake Plex, Sonarr and Radarr. `node test_dashboard.mjs` checks the page.
 Stable versions in `app.py` publish from `main`. The release workflow skips prereleases.
 
 ## License

@@ -13,6 +13,7 @@ import avail
 import approvals
 import status
 import ready
+import updater
 
 def ui_source():
     chunks = []
@@ -4461,7 +4462,7 @@ def native_watchlist_tests():
         assert "lists.py" in copied
         assert "avail.py" in copied
         assert "approvals.py" in copied
-        assert app.VERSION == "3.9.1"
+        assert app.VERSION == "3.10.0"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -5532,7 +5533,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.9.1"
+            assert app.VERSION == "3.10.0"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 
@@ -6851,4 +6852,595 @@ def status_card_tests():
 status_card_tests()
 
 print("recent:", [(x["title"], x["users"], x["result"]) for x in s.state.recent()])
+
+
+def container_update_tests():
+    import base64 as b64
+    import socket as pysock
+    import stat as pystat
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import unquote, urlparse
+
+    class FakeDocker:
+        def __init__(self, sock_path):
+            self.sock_path = sock_path
+            self.requests = []
+            self.lock = threading.Lock()
+            self.images = {}
+            self.tags = {}
+            self.containers = {}
+            self.remote = {}
+            self.fail_distribution = set()
+            self.httpd = None
+
+        def add_image(self, image_id, tags, digest=None):
+            repo_digests = []
+            if digest and tags:
+                repo_digests = [tags[0].rsplit(":", 1)[0] + "@" + digest]
+            self.images[image_id] = {
+                "Id": image_id, "RepoTags": list(tags), "RepoDigests": repo_digests, "Config": {},
+            }
+            for tag in tags:
+                self.tags[tag] = image_id
+
+        def add_container(self, spec):
+            self.containers[spec["Id"]] = spec
+            return spec
+
+        def list_payload(self):
+            out = []
+            for item in self.containers.values():
+                out.append({
+                    "Id": item["Id"],
+                    "Names": ["/" + item["Name"]],
+                    "Image": item.get("ListImage") or item.get("ImageName") or "",
+                    "ImageID": item.get("Image") or "",
+                    "State": "running" if item.get("Running", True) else "exited",
+                    "Labels": item.get("Labels") or {},
+                    "HostConfig": {"NetworkMode": item.get("NetworkMode") or "bridge"},
+                })
+            return out
+
+        def inspect_payload(self, item):
+            return {
+                "Id": item["Id"],
+                "Name": "/" + item["Name"],
+                "Image": item.get("Image") or "",
+                "Config": {
+                    "Image": item.get("ImageName") or "",
+                    "Labels": item.get("Labels") or {},
+                },
+                "HostConfig": {"NetworkMode": item.get("NetworkMode") or "bridge"},
+                "State": {"Running": item.get("Running", True)},
+            }
+
+        def start_http(self):
+            fake = self
+
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def _normalized_path(self):
+                    parsed = urlparse(self.path)
+                    path = parsed.path
+                    if path.startswith("/v1.") or path.startswith("/v1/"):
+                        parts = path.split("/", 2)
+                        path = "/" + parts[2] if len(parts) > 2 else "/"
+                    return path
+
+                def parse_request(self):
+                    ok = BaseHTTPRequestHandler.parse_request(self)
+                    if not ok:
+                        return False
+                    with fake.lock:
+                        fake.requests.append({
+                            "method": self.command,
+                            "path": self._normalized_path(),
+                            "raw_path": self.path,
+                        })
+                    return True
+
+                def _deny(self):
+                    body = b'{"message":"method not allowed"}'
+                    self.send_response(405)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def do_POST(self):
+                    self._deny()
+
+                def do_PUT(self):
+                    self._deny()
+
+                def do_DELETE(self):
+                    self._deny()
+
+                def do_PATCH(self):
+                    self._deny()
+
+                def do_HEAD(self):
+                    self._deny()
+
+                def do_GET(self):
+                    path = self._normalized_path()
+                    with fake.lock:
+                        code, obj = fake.dispatch(path)
+                    body = json.dumps(obj).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            if os.path.lexists(self.sock_path):
+                os.unlink(self.sock_path)
+
+            class UnixServer(ThreadingHTTPServer):
+                address_family = pysock.AF_UNIX
+                daemon_threads = True
+
+                def server_bind(self):
+                    self.socket.bind(self.server_address)
+                    self.server_address = self.socket.getsockname()
+                    self.server_name = "localhost"
+                    self.server_port = 0
+
+            self.httpd = UnixServer(self.sock_path, H)
+            threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+        def stop_http(self):
+            if self.httpd:
+                self.httpd.shutdown()
+                self.httpd.server_close()
+
+        def dispatch(self, path):
+            if path == "/version":
+                return 200, {"ApiVersion": "1.44", "MinAPIVersion": "1.40"}
+            if path == "/containers/json":
+                return 200, self.list_payload()
+            if path.startswith("/containers/") and path.endswith("/json"):
+                key = unquote(path[len("/containers/"):-len("/json")])
+                item = self.containers.get(key)
+                if not item:
+                    for cand in self.containers.values():
+                        if cand["Name"] == key or cand["Id"].startswith(key):
+                            item = cand
+                            break
+                if not item:
+                    return 404, {"message": "no such container"}
+                return 200, self.inspect_payload(item)
+            if path.startswith("/images/") and path.endswith("/json"):
+                ref = unquote(path[len("/images/"):-len("/json")])
+                image_id = self.tags.get(ref) or (ref if ref in self.images else None)
+                if not image_id:
+                    for iid in self.images:
+                        if iid == ref or iid.startswith(ref) or ref.startswith(iid):
+                            image_id = iid
+                            break
+                if not image_id:
+                    return 404, {"message": "no such image SECRET=should-not-leak"}
+                return 200, self.images[image_id]
+            if path.startswith("/distribution/"):
+                key = unquote(path[len("/distribution/"):-len("/json")])
+                if key in self.fail_distribution:
+                    return 500, {"message": "daemon exploded UI_PASSWORD=leaked-secret"}
+                digest = self.remote.get(key)
+                if not digest:
+                    return 404, {"message": "tag missing TOKEN=abcd"}
+                return 200, {"Descriptor": {"digest": digest}}
+            return 404, {"message": "not found " + path}
+
+    def labels(service, extra=None):
+        data = {
+            "com.docker.compose.project": "media",
+            "com.docker.compose.service": service,
+            "com.docker.compose.oneoff": "False",
+            "com.docker.compose.project.working_dir": "/srv/media files",
+            "com.docker.compose.project.config_files": "/srv/media files/compose.yml",
+        }
+        data.update(extra or {})
+        return data
+
+    def wait_checked(checker, seconds=4):
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            if checker.checked and not checker.checking:
+                return
+            time.sleep(0.02)
+        raise AssertionError("check did not finish")
+
+    td = tempfile.mkdtemp()
+    sock = os.path.join(td, "docker.sock")
+    fake = FakeDocker(sock)
+    old_id = "sha256:" + "a" * 64
+    new_id = "sha256:" + "b" * 64
+    local_id = "sha256:" + "c" * 64
+    pin_id = "sha256:" + "d" * 64
+    err_id = "sha256:" + "e" * 64
+    fake.add_image(old_id, ["demo/app:latest"], digest="sha256:old")
+    fake.add_image(new_id, ["demo/app:next"], digest="sha256:new")
+    fake.add_image(local_id, ["demo/local:latest"])
+    fake.add_image(pin_id, ["demo/pin:1"], digest="sha256:pin")
+    fake.add_image(err_id, ["demo/err:latest"], digest="sha256:err")
+    fake.remote["demo/app:latest"] = "sha256:old"
+    fake.remote["demo/app:next"] = "sha256:new"
+    fake.remote["demo/pin:1"] = "sha256:pin"
+    fake.fail_distribution.add("demo/err:latest")
+    fake.add_container({
+        "Id": "aaa111000001" + "b" * 52, "Name": "current", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("current"),
+    })
+    fake.add_container({
+        "Id": "bbb222000001" + "b" * 52, "Name": "stale", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("stale"),
+    })
+    fake.remote["demo/app:latest"] = "sha256:moved"
+    fake.add_container({
+        "Id": "ccc333000001" + "b" * 52, "Name": "downloaded", "Image": old_id,
+        "ImageName": "demo/app:next", "ListImage": old_id, "Labels": labels("downloaded"),
+    })
+    fake.add_container({
+        "Id": "ddd444000001" + "b" * 52, "Name": "pinned", "Image": pin_id,
+        "ImageName": "demo/pin@sha256:pin", "Labels": labels("pinned"),
+    })
+    fake.add_container({
+        "Id": "eee555000001" + "b" * 52, "Name": "local", "Image": local_id,
+        "ImageName": "demo/local:latest", "Labels": labels("local"),
+    })
+    fake.add_container({
+        "Id": "fff666000001" + "b" * 52, "Name": "broken", "Image": err_id,
+        "ImageName": "demo/err:latest", "Labels": labels("broken"),
+    })
+    fake.add_container({
+        "Id": "111777000001" + "b" * 52, "Name": "quoted", "Image": old_id,
+        "ImageName": "demo/app:latest",
+        "Labels": labels("quoted svc", {
+            "com.docker.compose.project": "media stack",
+            "com.docker.compose.service": "quoted svc",
+        }),
+    })
+    fake.add_container({
+        "Id": "222888000001" + "b" * 52, "Name": "unsafe", "Image": old_id,
+        "ImageName": "demo/app:latest",
+        "Labels": labels("-evil", {"com.docker.compose.service": "-evil"}),
+    })
+    fake.add_container({
+        "Id": "333999000001" + "b" * 52, "Name": "app", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("app"),
+    })
+    fake.add_container({
+        "Id": "444aaa000001" + "b" * 52, "Name": "helper", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("helper"),
+        "NetworkMode": "container:333999000001" + "b" * 52,
+    })
+    fake.add_container({
+        "Id": "555bbb000001" + "b" * 52, "Name": "plain", "Image": old_id,
+        "ImageName": "demo/plain:latest", "Labels": {},
+    })
+    fake.start_http()
+    engine = updater.DockerEngine(sock)
+    checker = updater.Checker(engine=engine)
+    try:
+        checker.refresh()
+        methods = {r["method"] for r in fake.requests}
+        assert methods == {"GET"}, methods
+        wait_checked(checker)
+        by_name = {it["name"]: it for it in checker.public()["items"]}
+        assert "plain" not in by_name
+        assert by_name["current"]["state"] == "available"
+        assert by_name["stale"]["state"] == "available"
+        assert by_name["downloaded"]["state"] == "available"
+        assert by_name["downloaded"]["message"] == updater.MSG_TAG_DIFFERS
+        assert "already downloaded" not in by_name["downloaded"]["message"]
+        assert by_name["stale"]["message"] == updater.MSG_AVAILABLE
+        assert by_name["pinned"]["state"] == "pinned"
+        assert by_name["local"]["state"] == "local"
+        assert by_name["broken"]["state"] == "error"
+        assert by_name["broken"]["message"] == updater.MSG_ERROR
+        blob = json.dumps(checker.public())
+        assert "leaked-secret" not in blob and "TOKEN=abcd" not in blob
+        assert "should-not-leak" not in blob
+        assert "command" not in by_name["quoted"]
+        assert "followers" not in by_name["app"]
+        versioned = [r for r in fake.requests if str(r.get("raw_path") or "").startswith("/v1.44/")]
+        assert versioned, fake.requests[:3]
+    finally:
+        fake.stop_http()
+
+    # current: registry digest matches the running image.
+    td = tempfile.mkdtemp()
+    fake = FakeDocker(os.path.join(td, "docker.sock"))
+    fake.add_image(old_id, ["demo/app:latest"], digest="sha256:old")
+    fake.remote["demo/app:latest"] = "sha256:old"
+    fake.add_container({
+        "Id": "aaa111000001" + "b" * 52, "Name": "current", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("current"),
+    })
+    fake.start_http()
+    try:
+        checker = updater.Checker(engine=updater.DockerEngine(fake.sock_path))
+        checker.refresh()
+        item = checker.public()["items"][0]
+        assert item["state"] == "current" and "command" not in item, item
+        assert {r["method"] for r in fake.requests} == {"GET"}
+    finally:
+        fake.stop_http()
+
+    # HTTP: off by default, TV refusal, same-origin, no update route.
+    td = tempfile.mkdtemp()
+    sock_path = os.path.join(td, "updater.sock")
+    prev_sock = os.environ.get("UPDATER_SOCKET")
+    os.environ["UPDATER_SOCKET"] = os.path.join(td, "missing.sock")
+    srv_off = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, "secret", "tv-secret"))
+    threading.Thread(target=srv_off.serve_forever, daemon=True).start()
+    off_root = f"http://127.0.0.1:{srv_off.server_port}"
+    admin = {"Authorization": "Basic " + b64.b64encode(b"admin:secret").decode()}
+    tv = {"Authorization": "Basic " + b64.b64encode(b"flexplex:tv-secret").decode()}
+
+    def hit(root, path, method="GET", headers=None, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        hdrs = dict(headers or {})
+        if data is not None:
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(root + path, data=data, headers=hdrs, method=method)
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read() or b"{}"), dict(r.headers)
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                parsed = json.loads(raw or b"{}")
+            except ValueError:
+                parsed = {"error": raw.decode()}
+            return e.code, parsed, dict(e.headers)
+
+    code, body, hdrs = hit(off_root, "/api/containers", headers=admin)
+    assert code == 200 and body.get("present") is False, body
+    assert "Access-Control-Allow-Origin" not in hdrs
+    code, body, _ = hit(off_root, "/api/containers/update", "POST", admin, {"name": "sonarr"})
+    assert code == 404, (code, body)
+    srv_off.shutdown()
+
+    fake_td = tempfile.mkdtemp()
+    fake = FakeDocker(os.path.join(fake_td, "docker.sock"))
+    fake.add_image(old_id, ["demo/app:latest"], digest="sha256:old")
+    fake.remote["demo/app:latest"] = "sha256:moved"
+    fake.add_container({
+        "Id": "aaa111000001" + "b" * 52, "Name": "sonarr", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("sonarr"),
+    })
+    fake.start_http()
+    live = updater.Checker(engine=updater.DockerEngine(fake.sock_path))
+    updater.prepare_socket(sock_path)
+    httpd = updater.UnixHTTPServer(sock_path, updater.make_updater_handler(live))
+    os.chmod(sock_path, updater.SOCK_MODE)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    mode = os.stat(sock_path).st_mode
+    assert pystat.S_ISSOCK(mode)
+    assert pystat.S_IMODE(mode) == updater.SOCK_MODE
+    assert pystat.S_IMODE(os.stat(td).st_mode) == updater.SOCK_DIR_MODE
+    os.environ["UPDATER_SOCKET"] = sock_path
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), app.make_handler(s, "secret", "tv-secret"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    root = f"http://127.0.0.1:{srv.server_port}"
+    host = urllib.parse.urlparse(root).netloc
+    try:
+        names = set()
+        body = {}
+        hdrs = {}
+        for _ in range(50):
+            code, body, hdrs = hit(root, "/api/containers", headers=admin)
+            names = {it["name"] for it in body.get("items") or []}
+            if "sonarr" in names:
+                break
+            time.sleep(0.05)
+        assert code == 200 and body.get("present") is True, body
+        assert "sonarr" in names
+        sonarr = [it for it in body["items"] if it["name"] == "sonarr"][0]
+        assert sonarr["state"] == "available" and "command" not in sonarr
+        assert sonarr["message"] == updater.MSG_AVAILABLE
+        assert "Access-Control-Allow-Origin" not in hdrs
+
+        code, _, _ = hit(root, "/api/containers", headers=tv)
+        assert code == 403
+        code, _, _ = hit(root, "/api/containers", headers={**admin, "Origin": "http://192.168.1.40:8080"})
+        assert code == 403
+        code, _, _ = hit(root, "/api/containers", headers={**admin, "Origin": "null"})
+        assert code == 403
+        code, _, _ = hit(root, "/api/containers", headers={**admin, "Origin": "file://"})
+        assert code == 403
+        code, body, _ = hit(root, "/api/containers", headers=admin)
+        assert code == 200, body
+        code, body, _ = hit(root, "/api/containers", headers={**admin, "Origin": "http://" + host, "Host": host})
+        assert code == 200, body
+        code, body, _ = hit(root, "/api/containers", headers={**admin, "Origin": "https://" + host, "Host": host})
+        assert code == 200, body
+        code, _, _ = hit(root, "/api/containers/update", "POST", admin, {"name": "sonarr"})
+        assert code == 404
+        code, body, _ = hit(root, "/api/updates/status", headers={**tv, "Origin": "null"})
+        assert code == 200
+        code, body, _ = hit(root, "/api/updates/status", headers=tv)
+        assert code == 200
+        assert {r["method"] for r in fake.requests} == {"GET"}
+    finally:
+        srv.shutdown()
+        httpd.shutdown()
+        fake.stop_http()
+        os.environ.pop("UPDATER_SOCKET", None)
+        if prev_sock:
+            os.environ["UPDATER_SOCKET"] = prev_sock
+
+    # GET /v1/containers returns immediately; overlapping scans are skipped.
+    fake_td = tempfile.mkdtemp()
+    fake = FakeDocker(os.path.join(fake_td, "docker.sock"))
+    fake.add_image(old_id, ["demo/app:latest"], digest="sha256:old")
+    fake.remote["demo/app:latest"] = "sha256:old"
+    fake.add_container({
+        "Id": "aaa111000001" + "b" * 52, "Name": "sonarr", "Image": old_id,
+        "ImageName": "demo/app:latest", "Labels": labels("sonarr"),
+    })
+    fake.start_http()
+    engine = updater.DockerEngine(fake.sock_path)
+    scans = {"n": 0}
+    orig_list = engine.list_containers
+
+    def slow_list():
+        scans["n"] += 1
+        time.sleep(0.3)
+        return orig_list()
+
+    engine.list_containers = slow_list
+    live = updater.Checker(engine=engine)
+    td = tempfile.mkdtemp()
+    sock_path = os.path.join(td, "updater.sock")
+    updater.prepare_socket(sock_path)
+    httpd = updater.UnixHTTPServer(sock_path, updater.make_updater_handler(live))
+    os.chmod(sock_path, updater.SOCK_MODE)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def unix_http(method, path, timeout=2):
+        conn = updater.UnixHTTPConnection(sock_path, timeout=timeout)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, json.loads(raw.decode() or "{}")
+        finally:
+            conn.close()
+
+    t0 = time.time()
+    code, body = unix_http("GET", "/v1/containers")
+    elapsed = time.time() - t0
+    assert code == 200 and elapsed < 0.25, elapsed
+    assert body.get("checking") is True
+    time.sleep(0.5)
+    first_scans = scans["n"]
+    code, body = unix_http("GET", "/v1/containers")
+    assert scans["n"] == first_scans, (scans["n"], first_scans)
+    code, body = unix_http("POST", "/v1/update")
+    assert code == 405
+    httpd.shutdown()
+    fake.stop_http()
+
+    # Idle timeout, total deadline, bounded concurrency, oversized body.
+    fake_td = tempfile.mkdtemp()
+    fake = FakeDocker(os.path.join(fake_td, "docker.sock"))
+    fake.start_http()
+    live = updater.Checker(engine=updater.DockerEngine(fake.sock_path))
+    td = tempfile.mkdtemp()
+    sock_path = os.path.join(td, "updater.sock")
+    updater.prepare_socket(sock_path)
+    httpd = updater.UnixHTTPServer(sock_path, updater.make_updater_handler(live))
+    os.chmod(sock_path, updater.SOCK_MODE)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    old_deadline = updater.REQUEST_DEADLINE
+    try:
+        conn = updater.UnixHTTPConnection(sock_path, timeout=3)
+        conn.putrequest("GET", "/v1/containers")
+        conn.putheader("Content-Length", "70000")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 400
+        conn.close()
+
+        idle = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+        idle.settimeout(updater.REQUEST_READ_TIMEOUT + 3)
+        idle.connect(sock_path)
+        t0 = time.time()
+        try:
+            idle.recv(16)
+        except Exception:
+            pass
+        waited = time.time() - t0
+        idle.close()
+        assert waited <= updater.REQUEST_READ_TIMEOUT + 2, waited
+
+        updater.REQUEST_DEADLINE = 1
+        slow = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+        slow.settimeout(4)
+        slow.connect(sock_path)
+        t0 = time.time()
+        try:
+            slow.sendall(b"GET /v1/containers HTTP/1.1\r\nHost: localhost\r\n")
+            time.sleep(0.4)
+            slow.sendall(b"X-Pad: ")
+            while time.time() - t0 < 3:
+                try:
+                    slow.sendall(b"a")
+                except Exception:
+                    break
+                time.sleep(0.2)
+            try:
+                slow.recv(16)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        waited = time.time() - t0
+        slow.close()
+        assert waited <= 2.5, waited
+        updater.REQUEST_DEADLINE = old_deadline
+
+        held = []
+        for _ in range(updater.MAX_CONNECTIONS):
+            sck = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+            sck.settimeout(2)
+            sck.connect(sock_path)
+            held.append(sck)
+        time.sleep(0.1)
+        extra = pysock.socket(pysock.AF_UNIX, pysock.SOCK_STREAM)
+        extra.settimeout(1)
+        extra.connect(sock_path)
+        extra.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        try:
+            got = extra.recv(64)
+        except Exception:
+            got = b""
+        extra.close()
+        assert got == b"", got
+        for sck in held:
+            sck.close()
+        assert all(r["method"] == "GET" for r in fake.requests)
+    finally:
+        updater.REQUEST_DEADLINE = old_deadline
+        httpd.shutdown()
+        fake.stop_http()
+
+    ui = ui_source()
+    assert 'id="containerUpdatesCard"' in ui and "/api/containers" in ui
+    assert "/api/updates/status" in ui
+    assert "does not change containers" in ui
+    assert "the way you normally do" in ui
+    assert "Copy command" not in ui and "cu-cmd" not in ui
+    assert "UPDATE_PASSWORD" not in ui
+    assert "/api/containers/update" not in ui
+    readme = open(os.path.join(app.HERE, "README.md"), encoding="utf-8").read()
+    compose_yml = open(os.path.join(app.HERE, "docker-compose.yml"), encoding="utf-8").read()
+    dockerfile = open(os.path.join(app.HERE, "Dockerfile"), encoding="utf-8").read()
+    env_example = open(os.path.join(app.HERE, ".env.example"), encoding="utf-8").read()
+    assert "TV_PASSWORD" in readme and "do not give a tv the ui password" in readme.lower()
+    assert "29.5" in readme and "XDG_RUNTIME_DIR" in readme
+    assert "docker compose up -d" in readme
+    assert "UPDATE_PASSWORD" not in readme and "UPDATE_PASSWORD" not in compose_yml
+    assert "UPDATE_PASSWORD" not in env_example
+    assert "compose folder" not in readme.lower()
+    assert "repository" in readme.lower() and "docker-compose.yml" in readme
+    assert "quick-start snippet" in readme.lower()
+    assert "no Origin header is accepted" in readme
+    assert "scheme is ignored" in readme
+    assert "already downloaded" not in readme
+    assert "command built from the compose labels" not in readme
+    assert "orama-updater:/run/orama-updater:ro" in compose_yml
+    assert "compose project folder" not in compose_yml
+    assert "docker-cli" not in dockerfile and "docker-compose" not in dockerfile
+    print("container update tests OK")
+
+
+container_update_tests()
+
 print("ALL OK")

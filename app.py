@@ -22,6 +22,7 @@ import collections
 import gzip
 import hmac
 import hashlib
+import http.client
 import io
 import ipaddress
 import json
@@ -30,7 +31,9 @@ import os
 import posixpath
 import re
 import shutil
+import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -65,7 +68,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.9.1"
+VERSION = "3.10.0"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -4469,6 +4472,69 @@ def command_origin_allowed(origin, host_header, content_type="", method="POST", 
     return origin_matches_host(origin, host_header)
 
 
+def container_origin_allowed(origin, host_header):
+    """Container list: this page, or a client with no Origin. Not null, not another site."""
+    if not origin:
+        return True
+    if origin == "null":
+        return False
+    return origin_matches_host(origin, host_header)
+
+
+UPDATER_SOCKET_DEFAULT = "/run/orama-updater/updater.sock"
+CONTAINER_OFF = {
+    "present": False,
+    "items": [],
+    "checking": False,
+    "check_error": None,
+    "checked": 0,
+}
+
+
+def updater_socket_path():
+    return os.environ.get("UPDATER_SOCKET", UPDATER_SOCKET_DEFAULT)
+
+
+def updater_present():
+    path = updater_socket_path()
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self.unix_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self.unix_path)
+        self.sock = sock
+
+
+def updater_call(method, path, timeout=30):
+    """Talk to orama-updater over the shared Unix socket. Never touches Docker."""
+    if not updater_present():
+        return None
+    conn = _UnixHTTPConnection(updater_socket_path(), timeout=timeout)
+    try:
+        conn.request(method, path)
+        resp = conn.getresponse()
+        raw = resp.read()
+        try:
+            data = json.loads(raw.decode() or "null")
+        except ValueError:
+            data = {"error": "updater returned invalid JSON"}
+        return resp.status, data
+    except OSError:
+        return 503, {"error": "updater is not reachable"}
+    finally:
+        conn.close()
+
+
 # --------------------------------------------------------------------------- tv updater
 # Ported from the standalone Orama installer. State stays in DATA_DIR/state.json
 # and the certificate stays in DATA_DIR/apps2samsung/Certificate, so an old
@@ -5213,6 +5279,16 @@ def make_handler(syncer, ui_password, tv_password=""):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _container_gate(self):
+            """UI login only. TV_PASSWORD is already refused by the allow-list."""
+            if getattr(self, "_auth_kind", "") != "ui":
+                self._send(403, {"error": "UI_PASSWORD required"})
+                return False
+            if not container_origin_allowed(self.headers.get("Origin"), self.headers.get("Host")):
+                self._send(403, {"error": "Request from another website refused"})
+                return False
+            return True
+
         def _authed(self):
             p = self._clean_path()
             self._auth_kind = "open"
@@ -5325,6 +5401,16 @@ def make_handler(syncer, ui_password, tv_password=""):
                     return self._static(os.path.join("fonts", name), "font/woff2")
             if p == "/api/updates/status":
                 return self._send(200, update_status(syncer.updater, urlparse(self.path).query))
+            if p == "/api/containers":
+                if not self._container_gate():
+                    return
+                if not updater_present():
+                    return self._send(200, dict(CONTAINER_OFF))
+                result = updater_call("GET", "/v1/containers", timeout=15)
+                if result is None:
+                    return self._send(200, dict(CONTAINER_OFF))
+                code, data = result
+                return self._send(code, data if isinstance(data, dict) else {"error": "updater failed"})
             if p == "/api/status":
                 cfg = Config(syncer.settings.all())
                 return self._send(200, {

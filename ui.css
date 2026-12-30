@@ -239,6 +239,12 @@ legend + * { clear: both; }
 .testline { min-height: 1.2em; margin: -4px 0 10px; font-size: 13px; }
 .ok { color: var(--ok); } .bad { color: var(--danger); }
 .actions { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.cu-row {
+  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 10px 16px; align-items: start;
+  padding: 14px 2px; border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
 .notes, .log { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
 .log { font: 12px/1.5 ui-monospace, monospace; max-height: 280px; overflow: auto; margin: 0; }
 .acct { display: flex; gap: 12px; align-items: center; }
@@ -264,6 +270,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .wl-actions [role="status"] { text-align: left; }
   .disc-row { grid-template-columns: minmax(0, 1fr) auto; }
   .hh-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .cu-row { grid-template-columns: minmax(0, 1fr) auto; }
 }
 @media (max-width: 759px) {
   html { scroll-padding-bottom: 96px; }
@@ -292,6 +299,7 @@ dialog ul { margin: 6px 0 12px; padding-left: 18px; }
   .wl-row { grid-template-columns: minmax(0, 1fr); }
   .disc-row { grid-template-columns: minmax(0, 1fr); }
   .hh-row { grid-template-columns: minmax(0, 1fr); }
+  .cu-row { grid-template-columns: minmax(0, 1fr); }
   .wl-greek-picks { flex-direction: column; align-items: stretch; }
   .wl-greek-picks select { width: 100%; }
 }

@@ -294,6 +294,18 @@
       <p class="small muted">Or copy the Certificate folder from Apps2Samsung into <span class="chip">data/apps2samsung/Certificate</span> on the server. The zip is unpacked only into that folder.</p>
     </div>
     <p class="small muted">TV address, auto-install, check interval, reinstall and the GitHub token are saved under <a href="#settings" data-page="settings">Settings</a>.</p>
+    <section class="card" id="containerUpdatesCard" aria-labelledby="cuHeading">
+      <h2 id="cuHeading">Containers</h2>
+      <p id="cuOff" class="small muted">Container update checks are off. Uncomment the <span class="chip">orama-updater</span> service in docker-compose.yml and share the updater socket volume with this server. The web app never gets the Docker socket.</p>
+      <div id="cuOn" class="hidden">
+        <p class="small muted">Shows compose-labelled containers, their images, and the check result. Update them the way you normally do. This page does not change containers.</p>
+        <div class="hero-row tight">
+          <button id="cuCheck" class="ghost" type="button">Check containers</button>
+          <span id="cuStatus" class="small muted" role="status"></span>
+        </div>
+        <div id="cuList" class="list" aria-live="polite"><span class="muted small">No check yet.</span></div>
+      </div>
+    </section>
   </section>
 
   <section id="page-tv" class="page hidden">

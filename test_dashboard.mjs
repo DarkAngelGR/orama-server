@@ -167,7 +167,15 @@ class El {
     walk(this);
     return out;
   }
-  closest() { return null; }
+  closest(sel) {
+    let n = this;
+    while (n && n instanceof El) {
+      if (matchSelector(n, sel, n.parentNode || n.ownerDocument)) return n;
+      n = n.parentNode;
+    }
+    return null;
+  }
+  focus() {}
   scrollIntoView() {}
   insertAdjacentHTML(position, html) {
     const holder = new El("div", this.ownerDocument);
@@ -265,6 +273,7 @@ function makeDocument(html) {
   doc.querySelector = sel => El.prototype.querySelector.call(doc, sel);
   doc.querySelectorAll = sel => El.prototype.querySelectorAll.call(doc, sel);
   doc.getElementById = id => doc.querySelector("#" + id);
+  doc.createElement = tag => new El(tag, doc);
   return doc;
 }
 
@@ -345,6 +354,16 @@ assert(js.includes("/api/dash") && js.includes("esc(s.name)") && js.includes('up
 assert(css.includes(".status-services") && css.includes(".status-host"), "Status card layout missing");
 assert(js.includes("Retry Greek subtitles") && js.includes("Searching ("), "Watch status labels missing");
 assert(!js.includes("localStorage") && !js.includes("sessionStorage"), "Dashboard must not persist tokens in web storage");
+assert(html.includes('id="containerUpdatesCard"') && html.includes('id="cuCheck"'),
+  "Container update checks section missing");
+assert(js.includes("/api/containers") && !js.includes("/api/containers/update"), "Container check API calls missing");
+assert(!js.includes("/api/updates/containers"), "Container checks must not use the TV /api/updates prefix");
+assert(html.includes("orama-updater") && !html.includes("UPDATE_PASSWORD"), "Off-by-default enable instructions missing");
+assert(html.includes("does not change containers"), "UI must not imply Orama will perform the update");
+assert(html.includes("the way you normally do"), "UI must tell the owner to update the usual way");
+assert(!js.includes("Copy command") && !css.includes(".cu-cmd"), "Update command UI must be gone");
+assert(js.includes("textContent") && js.includes("createElement"), "Container rows must render with textContent");
+assert(!html.includes("compose folder"), "UI must not ask to mount compose folders");
 
 const intervals = [];
 const timeouts = [];
@@ -367,6 +386,7 @@ const sandbox = {
   Blob: class { constructor() {} },
   URL: {createObjectURL: () => "blob:x", revokeObjectURL() {}},
   console,
+  navigator: {clipboard: {writeText: async () => {}}},
 };
 sandbox.window = sandbox;
 sandbox.window.open = () => null;
@@ -1188,6 +1208,41 @@ assert(fetchLog.some(x => x.path === "/api/tv/watchlist/session"),
 
 assert(js.includes('api("/api/plex/pin/" + pin.id, {method:"POST"})'),
   "Plex PIN completion must be a POST so a foreign page cannot finish sign-in with GET");
+
+fetchImpl = defaultFetch(async (pathName) => {
+  if (pathName === "/api/containers") return jsonResponse({present: false, enabled: false, items: []});
+  if (pathName === "/api/updates/status") return jsonResponse({installed: "1.0.0", latest: null, log: []});
+});
+await vm.runInContext("showPage('updates')", sandbox);
+await flush();
+await wait(20);
+assert(!$("#cuOff").classList.contains("hidden"), "Absent updater must explain how to enable container updates");
+assert($("#cuOn").classList.contains("hidden"), "Container list stays hidden while the updater is absent");
+
+fetchImpl = defaultFetch(async (pathName, method) => {
+  if (pathName === "/api/containers") {
+    return jsonResponse({
+      present: true, checking: false, checked: Date.now() / 1000,
+      items: [{name: "<img src=x onerror=alert(1)>", image: "linuxserver/sonarr:latest",
+        state: "available", message: "The registry tag points to a different image"}],
+    });
+  }
+  if (pathName === "/api/updates/status") return jsonResponse({installed: "1.0.0", latest: null, log: []});
+});
+await vm.runInContext("loadContainers()", sandbox);
+await flush();
+await wait(20);
+assert($("#cuOn").classList.contains("hidden") === false, "Present updater must show the container list");
+assert($("#cuList").textContent.includes("<img src=x onerror=alert(1)>"), "Discovered container must be listed as text");
+assert(!$("#cuList").querySelector("img"), "A container name must not become HTML");
+assert($("#cuList").textContent.includes("linuxserver/sonarr:latest"), "Container image must be listed");
+assert($("#cuList").textContent.includes("The registry tag points to a different image"),
+  "Available updates must show the check result");
+assert(!$("#cuList").textContent.includes("docker compose"), "The dashboard must not show an update command");
+assert(!$("#cuList").querySelector(".cu-cmd") && !$("#cuList").querySelector("button"),
+  "The dashboard must not offer a copy-command control");
+assert(!fetchLog.some(x => x.method === "POST" && String(x.path).includes("/api/containers")),
+  "The dashboard must not POST a container update");
 
 intervals.forEach(id => clearInterval(id));
 timeouts.forEach(id => clearTimeout(id));
