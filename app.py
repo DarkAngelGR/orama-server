@@ -68,7 +68,7 @@ PLEXTV = "https://plex.tv"
 PRODUCT = "watchlist-sync"
 INSTALLER_PRODUCT = "flexplex-installer"
 SERVER_NAME = "orama-server"
-VERSION = "3.10.0"
+VERSION = "3.10.1"
 UA = f"Orama Server/{VERSION}"
 
 # Rows the sync no longer needs. The 7-day auto-fetch quota keeps a full extra day.
@@ -277,6 +277,9 @@ class Settings:
                 d[key] = cast(float, d[key], FIELDS[key][1], _FLOAT_HI.get(key), lo)
         if not d.get("github_repo"):
             d["github_repo"] = FIELDS["github_repo"][1]
+        # The Settings page saves this field even when empty; that must not hide the compose value.
+        if not str(d.get("tv_ip") or "").strip():
+            d["tv_ip"] = os.environ.get("TV_IP", "").strip()
         return d
 
     def update(self, changes):

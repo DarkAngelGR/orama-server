@@ -3392,6 +3392,8 @@ def updater_tests():
                 assert sy.settings.all()["auto_install"] is False
                 assert sy.settings.all()["github_token"] == "gh-secret-token"
                 assert sy.settings.all()["check_hours"] == 0.25
+                sy.settings.update({"tv_ip": ""})
+                assert sy.settings.all()["tv_ip"] == "192.168.1.50"
                 sy.settings.update({"check_hours": 9999, "tv_ip": "10.0.0.8"})
                 assert sy.settings.all()["check_hours"] == 168
 
@@ -4462,7 +4464,7 @@ def native_watchlist_tests():
         assert "lists.py" in copied
         assert "avail.py" in copied
         assert "approvals.py" in copied
-        assert app.VERSION == "3.10.0"
+        assert app.VERSION == "3.10.1"
         print("native watchlist tests OK")
     finally:
         logging.getLogger("orama-server").removeHandler(catch)
@@ -5533,7 +5535,7 @@ def household_tests():
         prev_req = requests.Session.request
         requests.Session.request = arr_req
         try:
-            assert app.VERSION == "3.10.0"
+            assert app.VERSION == "3.10.1"
             household.ensure_table(sy.state.db)
             sy.state.db.execute("SELECT profile FROM household_profiles")
 
